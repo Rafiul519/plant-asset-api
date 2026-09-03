@@ -1,3 +1,12 @@
+import {
+  hashPassword,
+  verifyPassword,
+  createSession,
+  verifySession,
+  sessionCookie,
+  clearSessionCookie
+} from "./auth.js";
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -16,14 +25,31 @@ export default {
         return await healthCheck(env);
       }
 
+      if (path === "/api/admin/login" && method === "POST") {
+        return await adminLogin(request, env);
+      }
+
+      if (path === "/api/admin/logout" && method === "POST") {
+        return await adminLogout();
+      }
+
+      if (path === "/api/admin/me" && method === "GET") {
+        return await adminMe(request, env);
+      }
+
       if (path === "/api/equipment/search" && method === "GET") {
         return await searchEquipment(request, env);
       }
 
-      const equipmentMatch = path.match(/^\/api\/equipment\/(\d+)$/);
+      const equipmentMatch = path.match(
+        /^\/api\/equipment\/(\d+)$/
+      );
 
       if (equipmentMatch && method === "GET") {
-        return await getEquipment(equipmentMatch[1], env);
+        return await getEquipment(
+          equipmentMatch[1],
+          env
+        );
       }
 
       return jsonResponse(
@@ -50,17 +76,25 @@ export default {
 function corsHeaders() {
   return {
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Methods":
+      "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers":
+      "Content-Type, Authorization",
     "Content-Type": "application/json"
   };
 }
 
-function jsonResponse(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: corsHeaders()
-  });
+function jsonResponse(data, status = 200, extraHeaders = {}) {
+  return new Response(
+    JSON.stringify(data),
+    {
+      status,
+      headers: {
+        ...corsHeaders(),
+        ...extraHeaders
+      }
+    }
+  );
 }
 
 async function healthCheck(env) {
@@ -85,9 +119,135 @@ async function healthCheck(env) {
   });
 }
 
+async function adminLogin(request, env) {
+  const body = await request.json();
+
+  const username = body.username?.trim();
+  const password = body.password;
+
+  if (!username || !password) {
+    return jsonResponse(
+      {
+        success: false,
+        error: "Username and password are required"
+      },
+      400
+    );
+  }
+
+  const admin = await env.DB
+    .prepare(`
+      SELECT
+        id,
+        username,
+        password_hash
+      FROM admins
+      WHERE username = ?1
+      LIMIT 1
+    `)
+    .bind(username)
+    .first();
+
+  if (!admin) {
+    return jsonResponse(
+      {
+        success: false,
+        error: "Invalid username or password"
+      },
+      401
+    );
+  }
+
+  const validPassword = await verifyPassword(
+    password,
+    admin.password_hash
+  );
+
+  if (!validPassword) {
+    return jsonResponse(
+      {
+        success: false,
+        error: "Invalid username or password"
+      },
+      401
+    );
+  }
+
+  await env.DB
+    .prepare(`
+      UPDATE admins
+      SET last_login_at = CURRENT_TIMESTAMP
+      WHERE id = ?1
+    `)
+    .bind(admin.id)
+    .run();
+
+  const token = await createSession(
+    {
+      id: admin.id,
+      username: admin.username
+    },
+    env
+  );
+
+  return jsonResponse(
+    {
+      success: true,
+      message: "Login successful",
+      admin: {
+        id: admin.id,
+        username: admin.username
+      }
+    },
+    200,
+    {
+      "Set-Cookie": sessionCookie(token)
+    }
+  );
+}
+
+async function adminLogout() {
+  return jsonResponse(
+    {
+      success: true,
+      message: "Logout successful"
+    },
+    200,
+    {
+      "Set-Cookie": clearSessionCookie()
+    }
+  );
+}
+
+async function adminMe(request, env) {
+  const session = await verifySession(
+    request,
+    env
+  );
+
+  if (!session) {
+    return jsonResponse(
+      {
+        success: false,
+        error: "Not authenticated"
+      },
+      401
+    );
+  }
+
+  return jsonResponse({
+    success: true,
+    admin: {
+      id: session.id,
+      username: session.username
+    }
+  });
+}
+
 async function searchEquipment(request, env) {
   const url = new URL(request.url);
-  const query = url.searchParams.get("q")?.trim() || "";
+  const query =
+    url.searchParams.get("q")?.trim() || "";
 
   if (!query) {
     return jsonResponse({
@@ -204,4 +364,4 @@ async function getEquipment(id, env) {
     success: true,
     equipment
   });
-}
+    }
