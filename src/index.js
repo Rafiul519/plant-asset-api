@@ -91,30 +91,4 @@ export default {
       );
     }
   }
-};    }
-
-    // Request API
-    if (url.pathname.startsWith("/api/requests")) {
-      return requestRoutes(request, env);
-    }
-
-    // Admin API
-    if (url.pathname.startsWith("/api/admin")) {
-      return adminRoutes(request, env);
-    }
-
-    // History API
-    if (url.pathname.startsWith("/api/history")) {
-      return historyRoutes(request, env);
-    }
-
-    return Response.json(
-      {
-        success: false,
-        message: "API endpoint not found"
-      },
-      { status: 404 }
-    );
-  }
 };
-
