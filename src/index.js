@@ -1948,3 +1948,1374 @@ async function adminDeleteEquipment(
 /* ========================================
    ADMIN REQUEST LIST
 ======================================== */
+async function adminGetRequests(
+    request,
+    env,
+    cors
+) {
+
+    const admin =
+        await requireAdmin(
+            request,
+            env
+        );
+
+
+    if (!admin) {
+
+        return unauthorized(
+            cors
+        );
+
+    }
+
+
+    const url =
+        new URL(request.url);
+
+
+    const status =
+        cleanString(
+            url.searchParams.get("status")
+        ) ||
+        "ALL";
+
+
+    let query = `
+        SELECT
+            r.id,
+            r.request_code,
+            r.request_type,
+            r.equipment_id,
+            r.status,
+            r.reason,
+            r.submitted_at,
+            r.reviewed_at,
+            r.reviewed_by,
+            r.rejection_reason,
+
+            e.tag_number,
+            e.equipment_name,
+            e.equipment_type
+
+        FROM requests r
+
+        LEFT JOIN equipment e
+            ON e.id = r.equipment_id
+    `;
+
+
+    const bindings = [];
+
+
+    if (
+        status !== "ALL"
+    ) {
+
+        query += `
+            WHERE r.status = ?1
+        `;
+
+        bindings.push(status);
+
+    }
+
+
+    query += `
+        ORDER BY
+            CASE
+                WHEN r.status = 'PENDING'
+                THEN 1
+                ELSE 2
+            END,
+            r.submitted_at DESC
+        LIMIT 200
+    `;
+
+
+    const result =
+        await env.DB
+            .prepare(query)
+            .bind(...bindings)
+            .all();
+
+
+    const requests =
+        [];
+
+
+    for (
+        const item
+        of result.results
+    ) {
+
+        const changes =
+            await env.DB
+                .prepare(`
+                    SELECT
+                        id,
+                        request_id,
+                        field_name,
+                        old_value,
+                        new_value
+                    FROM request_changes
+                    WHERE request_id = ?1
+                    ORDER BY id ASC
+                `)
+                .bind(item.id)
+                .all();
+
+
+        requests.push({
+            ...item,
+            changes:
+                changes.results
+        });
+
+    }
+
+
+    return jsonResponse(
+        {
+            success: true,
+            count:
+                requests.length,
+            requests
+        },
+        200,
+        cors
+    );
+
+}
+
+
+/* ========================================
+   ADMIN APPROVE REQUEST
+======================================== */
+
+async function adminApproveRequest(
+    request,
+    env,
+    requestId,
+    cors
+) {
+
+    const admin =
+        await requireAdmin(
+            request,
+            env
+        );
+
+
+    if (!admin) {
+
+        return unauthorized(
+            cors
+        );
+
+    }
+
+
+    const id =
+        Number(requestId);
+
+
+    const requestRow =
+        await env.DB
+            .prepare(`
+                SELECT *
+                FROM requests
+                WHERE id = ?1
+                LIMIT 1
+            `)
+            .bind(id)
+            .first();
+
+
+    if (!requestRow) {
+
+        return jsonResponse(
+            {
+                success: false,
+                error:
+                    "Request not found."
+            },
+            404,
+            cors
+        );
+
+    }
+
+
+    if (
+        requestRow.status !==
+        "PENDING"
+    ) {
+
+        return jsonResponse(
+            {
+                success: false,
+                error:
+                    "This request has already been reviewed."
+            },
+            409,
+            cors
+        );
+
+    }
+
+
+    const changes =
+        await env.DB
+            .prepare(`
+                SELECT
+                    field_name,
+                    old_value,
+                    new_value
+                FROM request_changes
+                WHERE request_id = ?1
+                ORDER BY id ASC
+            `)
+            .bind(id)
+            .all();
+
+
+    if (
+        requestRow.request_type ===
+        "EDIT_EQUIPMENT"
+    ) {
+
+        if (!requestRow.equipment_id) {
+
+            return jsonResponse(
+                {
+                    success: false,
+                    error:
+                        "Equipment ID is missing from this request."
+                },
+                400,
+                cors
+            );
+
+        }
+
+
+        const equipment =
+            await env.DB
+                .prepare(`
+                    SELECT *
+                    FROM equipment
+                    WHERE id = ?1
+                    LIMIT 1
+                `)
+                .bind(
+                    requestRow.equipment_id
+                )
+                .first();
+
+
+        if (!equipment) {
+
+            return jsonResponse(
+                {
+                    success: false,
+                    error:
+                        "Equipment no longer exists."
+                },
+                404,
+                cors
+            );
+
+        }
+
+
+        const validChanges =
+            changes.results.filter(
+                change =>
+                    ALLOWED_EQUIPMENT_FIELDS.includes(
+                        change.field_name
+                    )
+            );
+
+
+        if (
+            validChanges.length === 0
+        ) {
+
+            return jsonResponse(
+                {
+                    success: false,
+                    error:
+                        "No valid changes found."
+                },
+                400,
+                cors
+            );
+
+        }
+
+
+        const assignments =
+            validChanges.map(
+                (change, index) =>
+                    `${change.field_name} = ?${index + 1}`
+            );
+
+
+        const values =
+            validChanges.map(
+                change =>
+                    change.new_value
+            );
+
+
+        const updatedByIndex =
+            values.length + 1;
+
+        const equipmentIdIndex =
+            values.length + 2;
+
+
+        const updateSql = `
+            UPDATE equipment
+            SET
+                ${assignments.join(", ")},
+                updated_at = CURRENT_TIMESTAMP,
+                updated_by = ?${updatedByIndex}
+            WHERE id = ?${equipmentIdIndex}
+        `;
+
+
+        const statements = [
+            env.DB
+                .prepare(updateSql)
+                .bind(
+                    ...values,
+                    admin.id,
+                    requestRow.equipment_id
+                ),
+
+            env.DB
+                .prepare(`
+                    UPDATE requests
+                    SET
+                        status = 'APPROVED',
+                        reviewed_at =
+                            CURRENT_TIMESTAMP,
+                        reviewed_by = ?1
+                    WHERE id = ?2
+                `)
+                .bind(
+                    admin.id,
+                    id
+                )
+        ];
+
+
+        await env.DB.batch(
+            statements
+        );
+
+
+        return jsonResponse(
+            {
+                success: true,
+                message:
+                    "Change request approved successfully."
+            },
+            200,
+            cors
+        );
+
+    }
+
+
+    if (
+        requestRow.request_type ===
+        "ADD_EQUIPMENT"
+    ) {
+
+        const data = {};
+
+
+        for (
+            const change
+            of changes.results
+        ) {
+
+            if (
+                ALLOWED_EQUIPMENT_FIELDS.includes(
+                    change.field_name
+                )
+            ) {
+
+                data[change.field_name] =
+                    change.new_value;
+
+            }
+
+        }
+
+
+        data.status =
+            data.status ||
+            "ACTIVE";
+
+
+        if (
+            !data.tag_number ||
+            !data.equipment_name
+        ) {
+
+            return jsonResponse(
+                {
+                    success: false,
+                    error:
+                        "Required equipment information is missing."
+                },
+                400,
+                cors
+            );
+
+        }
+
+
+        const duplicate =
+            await env.DB
+                .prepare(`
+                    SELECT id
+                    FROM equipment
+                    WHERE LOWER(tag_number) =
+                        LOWER(?1)
+                    LIMIT 1
+                `)
+                .bind(
+                    data.tag_number
+                )
+                .first();
+
+
+        if (duplicate) {
+
+            return jsonResponse(
+                {
+                    success: false,
+                    error:
+                        "Equipment with this tag number already exists."
+                },
+                409,
+                cors
+            );
+
+        }
+
+
+        const columns =
+            ALLOWED_EQUIPMENT_FIELDS
+                .filter(
+                    field =>
+                        hasValue(data[field]) ||
+                        field === "status"
+                );
+
+
+        const values =
+            columns.map(
+                field =>
+                    field === "status"
+                        ? (
+                            hasValue(data[field])
+                                ? data[field]
+                                : "ACTIVE"
+                        )
+                        : data[field]
+            );
+
+
+        const placeholders =
+            columns.map(
+                (_, index) =>
+                    `?${index + 1}`
+            );
+
+
+        const createdByIndex =
+            columns.length + 1;
+
+
+        const requestIdIndex =
+            columns.length + 2;
+
+
+        const insertSql = `
+            INSERT INTO equipment (
+                ${columns.join(", ")},
+                created_by,
+                updated_by
+            )
+            VALUES (
+                ${placeholders.join(", ")},
+                ?${createdByIndex},
+                ?${createdByIndex}
+            )
+        `;
+
+
+        const insertStatement =
+            env.DB
+                .prepare(insertSql)
+                .bind(
+                    ...values,
+                    admin.id
+                );
+
+
+        const updateRequestStatement =
+            env.DB
+                .prepare(`
+                    UPDATE requests
+                    SET
+                        status = 'APPROVED',
+                        reviewed_at =
+                            CURRENT_TIMESTAMP,
+                        reviewed_by = ?1
+                    WHERE id = ?2
+                `)
+                .bind(
+                    admin.id,
+                    id
+                );
+
+
+        await env.DB.batch([
+            insertStatement,
+            updateRequestStatement
+        ]);
+
+
+        return jsonResponse(
+            {
+                success: true,
+                message:
+                    "Equipment request approved successfully."
+            },
+            200,
+            cors
+        );
+
+    }
+
+
+    return jsonResponse(
+        {
+            success: false,
+            error:
+                "Unknown request type."
+        },
+        400,
+        cors
+    );
+
+}
+
+
+/* ========================================
+   ADMIN REJECT REQUEST
+======================================== */
+async function adminRejectRequest(
+    request,
+    env,
+    requestId,
+    cors
+) {
+
+    const admin =
+        await requireAdmin(
+            request,
+            env
+        );
+
+
+    if (!admin) {
+
+        return unauthorized(
+            cors
+        );
+
+    }
+
+
+    const id =
+        Number(requestId);
+
+
+    const requestRow =
+        await env.DB
+            .prepare(`
+                SELECT
+                    id,
+                    status
+                FROM requests
+                WHERE id = ?1
+                LIMIT 1
+            `)
+            .bind(id)
+            .first();
+
+
+    if (!requestRow) {
+
+        return jsonResponse(
+            {
+                success: false,
+                error:
+                    "Request not found."
+            },
+            404,
+            cors
+        );
+
+    }
+
+
+    if (
+        requestRow.status !==
+        "PENDING"
+    ) {
+
+        return jsonResponse(
+            {
+                success: false,
+                error:
+                    "This request has already been reviewed."
+            },
+            409,
+            cors
+        );
+
+    }
+
+
+    let rejectionReason = null;
+
+
+    try {
+
+        const body =
+            await readJson(request);
+
+        rejectionReason =
+            cleanString(
+                body.reason ??
+                body.rejection_reason
+            );
+
+    } catch {
+
+        rejectionReason = null;
+
+    }
+
+
+    await env.DB
+        .prepare(`
+            UPDATE requests
+            SET
+                status = 'REJECTED',
+                reviewed_at =
+                    CURRENT_TIMESTAMP,
+                reviewed_by = ?1,
+                rejection_reason = ?2
+            WHERE id = ?3
+        `)
+        .bind(
+            admin.id,
+            rejectionReason,
+            id
+        )
+        .run();
+
+
+    return jsonResponse(
+        {
+            success: true,
+            message:
+                "Request rejected successfully."
+        },
+        200,
+        cors
+    );
+
+}
+
+
+/* ========================================
+   CREATE NEW ADMIN
+======================================== */
+
+async function createNewAdmin(
+    request,
+    env,
+    cors
+) {
+
+    const currentAdmin =
+        await requireAdmin(
+            request,
+            env
+        );
+
+
+    if (!currentAdmin) {
+
+        return unauthorized(
+            cors
+        );
+
+    }
+
+
+    const body =
+        await readJson(request);
+
+
+    const username =
+        cleanString(
+            body.username
+        );
+
+    const password =
+        typeof body.password === "string"
+            ? body.password
+            : "";
+
+
+    if (!username) {
+
+        return jsonResponse(
+            {
+                success: false,
+                error:
+                    "Username is required."
+            },
+            400,
+            cors
+        );
+
+    }
+
+
+    if (
+        password.length < 8
+    ) {
+
+        return jsonResponse(
+            {
+                success: false,
+                error:
+                    "Password must be at least 8 characters."
+            },
+            400,
+            cors
+        );
+
+    }
+
+
+    const existing =
+        await env.DB
+            .prepare(`
+                SELECT id
+                FROM admins
+                WHERE LOWER(username) =
+                    LOWER(?1)
+                LIMIT 1
+            `)
+            .bind(username)
+            .first();
+
+
+    if (existing) {
+
+        return jsonResponse(
+            {
+                success: false,
+                error:
+                    "Username already exists."
+            },
+            409,
+            cors
+        );
+
+    }
+
+
+    const passwordHash =
+        await hashPassword(
+            password
+        );
+
+
+    const result =
+        await env.DB
+            .prepare(`
+                INSERT INTO admins (
+                    username,
+                    password_hash
+                )
+                VALUES (
+                    ?1,
+                    ?2
+                )
+            `)
+            .bind(
+                username,
+                passwordHash
+            )
+            .run();
+
+
+    return jsonResponse(
+        {
+            success: true,
+            message:
+                "New administrator created successfully.",
+            admin_id:
+                result.meta.last_row_id
+        },
+        201,
+        cors
+    );
+
+}
+
+
+/* ========================================
+   CHANGE PASSWORD
+======================================== */
+
+/* ========================================
+   CHANGE PASSWORD
+======================================== */
+
+async function changeAdminPassword(
+    request,
+    env,
+    cors
+) {
+
+    const admin =
+        await requireAdmin(
+            request,
+            env
+        );
+
+
+    if (!admin) {
+
+        return unauthorized(
+            cors
+        );
+
+    }
+
+
+    const body =
+        await readJson(request);
+
+
+    const currentPassword =
+        typeof body.current_password === "string"
+            ? body.current_password
+            : "";
+
+    const newPassword =
+        typeof body.new_password === "string"
+            ? body.new_password
+            : "";
+
+
+    if (
+        !currentPassword ||
+        !newPassword
+    ) {
+
+        return jsonResponse(
+            {
+                success: false,
+                error:
+                    "Current and new passwords are required."
+            },
+            400,
+            cors
+        );
+
+    }
+
+
+    if (
+        newPassword.length < 8
+    ) {
+
+        return jsonResponse(
+            {
+                success: false,
+                error:
+                    "New password must be at least 8 characters."
+            },
+            400,
+            cors
+        );
+
+    }
+
+
+    const adminRow =
+        await env.DB
+            .prepare(`
+                SELECT
+                    id,
+                    password_hash
+                FROM admins
+                WHERE id = ?1
+                LIMIT 1
+            `)
+            .bind(admin.id)
+            .first();
+
+
+    if (!adminRow) {
+
+        return unauthorized(
+            cors
+        );
+
+    }
+
+
+    const valid =
+        await verifyPassword(
+            currentPassword,
+            adminRow.password_hash
+        );
+
+
+    if (!valid) {
+
+        return jsonResponse(
+            {
+                success: false,
+                error:
+                    "Current password is incorrect."
+            },
+            401,
+            cors
+        );
+
+    }
+
+
+    const newHash =
+        await hashPassword(
+            newPassword
+        );
+
+
+    await env.DB
+        .prepare(`
+            UPDATE admins
+            SET
+                password_hash = ?1,
+                updated_at =
+                    CURRENT_TIMESTAMP
+            WHERE id = ?2
+        `)
+        .bind(
+            newHash,
+            admin.id
+        )
+        .run();
+
+
+    return jsonResponse(
+        {
+            success: true,
+            message:
+                "Password changed successfully."
+        },
+        200,
+        cors
+    );
+
+}
+
+
+/* ========================================
+   REQUIRE ADMIN
+======================================== */
+
+async function requireAdmin(
+    request,
+    env
+) {
+
+    const session =
+        await verifySession(
+            request,
+            env
+        );
+
+
+    if (!session) {
+        return null;
+    }
+
+
+    return session;
+
+}
+
+
+/* ========================================
+   UNAUTHORIZED
+======================================== */
+
+function unauthorized(cors) {
+
+    return jsonResponse(
+        {
+            success: false,
+            error:
+                "Authentication required."
+        },
+        401,
+        cors
+    );
+
+}
+
+
+/* ========================================
+   NORMALIZE EQUIPMENT DATA
+======================================== */
+
+function normalizeEquipmentData(
+    body
+) {
+
+    const data = {};
+
+
+    for (
+        const field
+        of ALLOWED_EQUIPMENT_FIELDS
+    ) {
+
+        if (
+            Object.prototype.hasOwnProperty.call(
+                body,
+                field
+            )
+        ) {
+
+            if (
+                body[field] === null ||
+                body[field] === undefined
+            ) {
+
+                data[field] = null;
+
+            } else {
+
+                data[field] =
+                    String(
+                        body[field]
+                    ).trim() || null;
+
+            }
+
+        } else {
+
+            data[field] = null;
+
+        }
+
+    }
+
+
+    if (!data.status) {
+
+        data.status =
+            "ACTIVE";
+
+    }
+
+
+    return data;
+
+}
+
+
+/* ========================================
+   EXTRACT CHANGES
+======================================== */
+
+function extractChanges(
+    body,
+    equipment,
+    allowedFields
+) {
+
+    const changes = [];
+
+
+    if (
+        Array.isArray(
+            body.changes
+        )
+    ) {
+
+        for (
+            const item
+            of body.changes
+        ) {
+
+            const field =
+                cleanString(
+                    item.field_name ??
+                    item.fieldName
+                );
+
+
+            if (
+                !allowedFields.includes(
+                    field
+                )
+            ) {
+                continue;
+            }
+
+
+            const oldValue =
+                normalizeValue(
+                    equipment[field]
+                );
+
+            const newValue =
+                normalizeValue(
+                    item.new_value ??
+                    item.newValue
+                );
+
+
+            if (
+                oldValue !==
+                newValue
+            ) {
+
+                changes.push({
+                    field_name: field,
+                    old_value: oldValue,
+                    new_value: newValue
+                });
+
+            }
+
+        }
+
+
+        return removeDuplicateChanges(
+            changes
+        );
+
+    }
+
+
+    for (
+        const field
+        of allowedFields
+    ) {
+
+        if (
+            !Object.prototype.hasOwnProperty.call(
+                body,
+                field
+            )
+        ) {
+            continue;
+        }
+
+
+        const oldValue =
+            normalizeValue(
+                equipment[field]
+            );
+
+        const newValue =
+            normalizeValue(
+                body[field]
+            );
+
+
+        if (
+            oldValue !==
+            newValue
+        ) {
+
+            changes.push({
+                field_name: field,
+                old_value: oldValue,
+                new_value: newValue
+            });
+
+        }
+
+    }
+
+
+    return changes;
+
+}
+
+
+/* ========================================
+   REMOVE DUPLICATE CHANGES
+======================================== */
+
+function removeDuplicateChanges(
+    changes
+) {
+
+    const map =
+        new Map();
+
+
+    for (
+        const change
+        of changes
+    ) {
+
+        map.set(
+            change.field_name,
+            change
+        );
+
+    }
+
+
+    return Array.from(
+        map.values()
+    );
+
+}
+
+
+/* ========================================
+   GENERATE REQUEST CODE
+======================================== */
+
+async function generateRequestCode(
+    db
+) {
+
+    for (
+        let attempt = 0;
+        attempt < 10;
+        attempt++
+    ) {
+
+        const random =
+            crypto.randomUUID()
+                .replace(/-/g, "")
+                .slice(0, 7)
+                .toUpperCase();
+
+
+        const code =
+            `REQ-${random}`;
+
+
+        const existing =
+            await db
+                .prepare(`
+                    SELECT id
+                    FROM requests
+                    WHERE request_code = ?1
+                    LIMIT 1
+                `)
+                .bind(code)
+                .first();
+
+
+        if (!existing) {
+
+            return code;
+
+        }
+
+    }
+
+
+    throw new Error(
+        "Unable to generate request code."
+    );
+
+}
+
+
+/* ========================================
+   HELPERS
+======================================== */
+
+function cleanString(value) {
+
+    if (
+        value === null ||
+        value === undefined
+    ) {
+
+        return "";
+
+    }
+
+
+    return String(value).trim();
+
+}
+
+
+function normalizeValue(value) {
+
+    if (
+        value === null ||
+        value === undefined
+    ) {
+
+        return null;
+
+    }
+
+
+    const cleaned =
+        String(value).trim();
+
+
+    return cleaned || null;
+
+}
+
+
+function hasValue(value) {
+
+    return (
+        value !== null &&
+        value !== undefined &&
+        String(value).trim() !== ""
+    );
+
+}
+
+
+/* ========================================
+   END OF INDEX.JS
+======================================== */
