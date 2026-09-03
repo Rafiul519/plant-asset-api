@@ -568,14 +568,17 @@ async function healthCheck(
             message:
                 "PLANT ASSET HUB API is running",
             database:
-                "connected"
+                "connected",
+            secret_configured:
+                Boolean(
+                    env.ADMIN_SESSION_SECRET
+                )
         },
         200,
         cors
     );
 
 }
-
 
 /* ========================================
    AUTH LOGIN
