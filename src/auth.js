@@ -93,48 +93,88 @@ export async function createSession(admin, env) {
 }
 
 export async function verifySession(request, env) {
-  const cookieHeader = request.headers.get("Cookie") || "";
 
-  const token = getCookie(cookieHeader, SESSION_COOKIE);
+    const authHeader =
+        request.headers.get("Authorization") || "";
 
-  if (!token) {
-    return null;
-  }
+    let token = null;
 
-  const parts = token.split(".");
-
-  if (parts.length !== 2) {
-    return null;
-  }
-
-  const [payload, signature] = parts;
-
-  const expectedSignature = await sign(
-    payload,
-    env.ADMIN_SESSION_SECRET
-  );
-
-  if (!timingSafeStringEqual(signature, expectedSignature)) {
-    return null;
-  }
-
-  try {
-    const data = JSON.parse(base64UrlDecode(payload));
-
-    if (!data.id || !data.exp) {
-      return null;
+    if (
+        authHeader.startsWith("Bearer ")
+    ) {
+        token =
+            authHeader.slice(7).trim();
     }
 
-    if (Math.floor(Date.now() / 1000) > data.exp) {
-      return null;
+    if (!token) {
+
+        const cookieHeader =
+            request.headers.get("Cookie") || "";
+
+        token =
+            getCookie(
+                cookieHeader,
+                SESSION_COOKIE
+            );
     }
 
-    return data;
-  } catch {
-    return null;
-  }
+    if (!token) {
+        return null;
+    }
+
+    const parts =
+        token.split(".");
+
+    if (parts.length !== 2) {
+        return null;
+    }
+
+    const [payload, signature] =
+        parts;
+
+    const expectedSignature =
+        await sign(
+            payload,
+            env.ADMIN_SESSION_SECRET
+        );
+
+    if (
+        !timingSafeStringEqual(
+            signature,
+            expectedSignature
+        )
+    ) {
+        return null;
+    }
+
+    try {
+
+        const data =
+            JSON.parse(
+                base64UrlDecode(payload)
+            );
+
+        if (
+            !data.id ||
+            !data.exp
+        ) {
+            return null;
+        }
+
+        if (
+            Math.floor(Date.now() / 1000)
+            > data.exp
+        ) {
+            return null;
+        }
+
+        return data;
+
+    } catch {
+
+        return null;
+    }
 }
-
 export function sessionCookie(token) {
   return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=${SESSION_MAX_AGE}`;
 }
