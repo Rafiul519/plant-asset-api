@@ -1,0 +1,11 @@
+name = "plant-asset-hub"
+main = "src/index.js"
+compatibility_date = "2026-09-03"
+
+[vars]
+APP_NAME = "PLANT ASSET HUB"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "table_dalmia_db"
+database_id = "007b5afc-6cbd-4c6b-a5de-a6c133dcece6"
