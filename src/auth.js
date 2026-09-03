@@ -144,30 +144,62 @@ export function clearSessionCookie() {
 }
 
 async function sign(data, secret) {
-  if (!secret) {
-    throw new Error("ADMIN_SESSION_SECRET is not configured");
-  }
 
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    {
-      name: "HMAC",
-      hash: "SHA-256"
-    },
-    false,
-    ["sign"]
-  );
+    if (
+        secret === null ||
+        secret === undefined ||
+        String(secret).trim() === ""
+    ) {
+        throw new Error(
+            "ADMIN_SESSION_SECRET is empty"
+        );
+    }
 
-  const signature = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    new TextEncoder().encode(data)
-  );
 
-  return base64UrlEncode(
-    new Uint8Array(signature)
-  );
+    const secretText =
+        String(secret).trim();
+
+
+    const secretBytes =
+        new TextEncoder().encode(
+            secretText
+        );
+
+
+    const dataBytes =
+        new TextEncoder().encode(
+            String(data)
+        );
+
+
+    const key =
+        await crypto.subtle.importKey(
+            "raw",
+            secretBytes,
+            {
+                name: "HMAC",
+                hash: {
+                    name: "SHA-256"
+                }
+            },
+            false,
+            ["sign"]
+        );
+
+
+    const signature =
+        await crypto.subtle.sign(
+            {
+                name: "HMAC"
+            },
+            key,
+            dataBytes
+        );
+
+
+    return base64UrlEncode(
+        new Uint8Array(signature)
+    );
 }
 
 function timingSafeEqual(a, b) {
