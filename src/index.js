@@ -698,15 +698,16 @@ async function adminLogin(
 
 
     return new Response(
-        JSON.stringify({
-            success: true,
-            message:
-                "Login successful.",
-            admin: {
-                id: admin.id,
-                username: admin.username
-            }
-        }),
+    JSON.stringify({
+        success: true,
+        message:
+            "Login successful.",
+        token: token,
+        admin: {
+            id: admin.id,
+            username: admin.username
+        }
+    }),
         {
             status: 200,
             headers: {
