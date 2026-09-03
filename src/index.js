@@ -681,6 +681,7 @@ async function adminLogin(
             env
         );
 
+    console.log("SESSION TOKEN CREATED:", token);
 
     await env.DB
         .prepare(`
@@ -728,6 +729,13 @@ async function getCurrentAdmin(
     env,
     cors
 ) {
+    const cookieHeader =
+    request.headers.get("Cookie") || "";
+
+console.log(
+    "COOKIE HEADER:",
+    cookieHeader ? "PRESENT" : "EMPTY"
+);
 
     const admin =
         await requireAdmin(
