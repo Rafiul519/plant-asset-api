@@ -36,25 +36,13 @@ function response(data, status = 200) {
   return Response.json(data, { status });
 }
 
-function generateToken() {
-  const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-
-  return Array.from(bytes)
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-function valueToString(value) {
-  if (value === null || value === undefined) return null;
-  return String(value);
-}
-
-async function getEquipmentSnapshot(db, equipmentId) {
+async function getEquipment(db, id) {
   return await db
     .prepare(`
       SELECT
         e.*,
+
+        ee.id AS electrical_id,
         ee.voltage,
         ee.power_kw,
         ee.hp,
@@ -64,500 +52,194 @@ async function getEquipmentSnapshot(db, equipmentId) {
         ee.frequency,
         ee.rpm,
         ee.phase,
+
+        ea.id AS additional_id,
         ea.note AS additional_note,
         ea.last_maintenance
+
       FROM equipment e
+
       LEFT JOIN equipment_electrical ee
         ON ee.equipment_id = e.id
+
       LEFT JOIN equipment_additional ea
         ON ea.equipment_id = e.id
+
       WHERE e.id = ?
     `)
-    .bind(equipmentId)
-    .first();
-}
-
-async function getRequest(db, id) {
-  const request = await db
-    .prepare(`
-      SELECT
-        r.*,
-        a.username AS reviewer_username
-      FROM requests r
-      LEFT JOIN admins a
-        ON a.id = r.reviewed_by
-      WHERE r.id = ?
-    `)
     .bind(id)
     .first();
-
-  if (!request) return null;
-
-  const changes = await db
-    .prepare(`
-      SELECT
-        id,
-        request_id,
-        field_name,
-        old_value,
-        new_value
-      FROM request_changes
-      WHERE request_id = ?
-      ORDER BY id ASC
-    `)
-    .bind(id)
-    .all();
-
-  return {
-    ...request,
-    changes: changes.results || []
-  };
 }
 
-/*
- * POST /api/requests
- *
- * User submits ADD or EDIT request.
- */
-async function createRequest(request, env) {
-  const db = env.DB;
-  const body = await request.json();
-
-  const requestType = String(
-    body.request_type || ""
-  ).toUpperCase();
-
-  if (!["ADD", "EDIT"].includes(requestType)) {
-    return response(
-      {
-        success: false,
-        message: "request_type must be ADD or EDIT"
-      },
-      400
-    );
-  }
-
-  const submittedBy = Number(body.submitted_by);
-
-  if (!Number.isInteger(submittedBy) || submittedBy < 1) {
-    return response(
-      {
-        success: false,
-        message: "submitted_by is required"
-      },
-      400
-    );
-  }
-
-  let equipmentId = null;
-  let current = null;
-
-  if (requestType === "EDIT") {
-    equipmentId = Number(body.equipment_id);
-
-    if (!Number.isInteger(equipmentId)) {
-      return response(
-        {
-          success: false,
-          message: "equipment_id is required for EDIT request"
-        },
-        400
-      );
-    }
-
-    current = await getEquipmentSnapshot(db, equipmentId);
-
-    if (!current) {
-      return response(
-        {
-          success: false,
-          message: "Equipment not found"
-        },
-        404
-      );
-    }
-  }
-
-  const changes = [];
-
-  /*
-   * Accept changes either as:
-   *
-   * changes: {
-   *   tag_number: "...",
-   *   equipment_name: "..."
-   * }
-   *
-   * OR direct fields in body.
-   */
-  const inputChanges =
-    body.changes && typeof body.changes === "object"
-      ? body.changes
-      : body;
-
-  for (const field of EQUIPMENT_FIELDS) {
-    if (
-      Object.prototype.hasOwnProperty.call(
-        inputChanges,
-        field
-      )
-    ) {
-      const newValue = inputChanges[field];
-
-      let oldValue = null;
-
-      if (current) {
-        oldValue = current[field];
-      }
-
-      changes.push({
-        field_name: field,
-        old_value: valueToString(oldValue),
-        new_value: valueToString(newValue)
-      });
-    }
-  }
-
-  for (const field of ELECTRICAL_FIELDS) {
-    if (
-      Object.prototype.hasOwnProperty.call(
-        inputChanges,
-        field
-      )
-    ) {
-      const oldValue = current
-        ? current[field]
-        : null;
-
-      changes.push({
-        field_name: `electrical.${field}`,
-        old_value: valueToString(oldValue),
-        new_value: valueToString(inputChanges[field])
-      });
-    }
-  }
-
-  if (
-    Object.prototype.hasOwnProperty.call(
-      inputChanges,
-      "note"
-    )
-  ) {
-    changes.push({
-      field_name: "additional.note",
-      old_value: valueToString(
-        current?.additional_note ?? null
-      ),
-      new_value: valueToString(inputChanges.note)
-    });
-  }
-
-  if (
-    Object.prototype.hasOwnProperty.call(
-      inputChanges,
-      "last_maintenance"
-    )
-  ) {
-    changes.push({
-      field_name: "additional.last_maintenance",
-      old_value: valueToString(
-        current?.last_maintenance ?? null
-      ),
-      new_value: valueToString(
-        inputChanges.last_maintenance
-      )
-    });
-  }
-
-  /*
-   * ADD request must contain the minimum equipment data.
-   */
-  if (requestType === "ADD") {
-    const fields = Object.fromEntries(
-      changes.map((item) => [
-        item.field_name,
-        item.new_value
-      ])
-    );
-
-    if (
-      !fields.tag_number ||
-      !fields.equipment_name ||
-      !fields.equipment_type
-    ) {
-      return response(
-        {
-          success: false,
-          message:
-            "ADD request requires tag_number, equipment_name and equipment_type"
-        },
-        400
-      );
-    }
-  }
-
-  if (changes.length === 0) {
-    return response(
-      {
-        success: false,
-        message: "No changes supplied"
-      },
-      400
-    );
-  }
-
-  const token = generateToken();
-
-  const reason =
-    body.reason == null
-      ? null
-      : String(body.reason).trim();
-
-  const result = await db
-    .prepare(`
-      INSERT INTO requests (
-        token,
-        request_type,
-        equipment_id,
-        submitted_by,
-        status,
-        reason
-      )
-      VALUES (?, ?, ?, ?, 'PENDING', ?)
-    `)
-    .bind(
-      token,
-      requestType,
-      equipmentId,
-      submittedBy,
-      reason
-    )
-    .run();
-
-  const requestId = result.meta.last_row_id;
-
-  const statements = [];
-
-  for (const change of changes) {
-    statements.push(
-      db
-        .prepare(`
-          INSERT INTO request_changes (
-            request_id,
-            field_name,
-            old_value,
-            new_value
-          )
-          VALUES (?, ?, ?, ?)
-        `)
-        .bind(
-          requestId,
-          change.field_name,
-          change.old_value,
-          change.new_value
-        )
-    );
-  }
-
-  await db.batch(statements);
-
-  return response(
-    {
-      success: true,
-      message: "Request submitted successfully",
-      data: {
-        id: requestId,
-        token,
-        request_type: requestType,
-        equipment_id: equipmentId,
-        status: "PENDING"
-      }
-    },
-    201
-  );
+function cleanValue(value) {
+  if (value === undefined) return null;
+  return value;
 }
 
-/*
- * GET /api/requests/token/:token
- *
- * User can check their request using the secret token.
- */
-async function getByToken(request, env, token) {
-  const data = await env.DB
-    .prepare(`
-      SELECT
-        r.id,
-        r.token,
-        r.request_type,
-        r.equipment_id,
-        r.status,
-        r.reason,
-        r.rejection_reason,
-        r.created_at,
-        r.reviewed_at,
-        a.username AS reviewer_username
-      FROM requests r
-      LEFT JOIN admins a
-        ON a.id = r.reviewed_by
-      WHERE r.token = ?
-    `)
-    .bind(token)
-    .first();
-
-  if (!data) {
-    return response(
-      {
-        success: false,
-        message: "Request not found"
-      },
-      404
-    );
-  }
-
-  const changes = await env.DB
-    .prepare(`
-      SELECT
-        field_name,
-        old_value,
-        new_value
-      FROM request_changes
-      WHERE request_id = ?
-      ORDER BY id ASC
-    `)
-    .bind(data.id)
-    .all();
-
-  return response({
-    success: true,
-    data: {
-      ...data,
-      changes: changes.results || []
-    }
-  });
-}
-
-export default async function requestRoutes(request, env) {
+export default async function equipmentRoutes(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
+  const db = env.DB;
 
   /*
-   * POST /api/requests
+   * GET /api/equipment/search?q=
    */
-  if (path === "/api/requests" && method === "POST") {
-    return await createRequest(request, env);
+  if (path === "/api/equipment/search" && method === "GET") {
+    const q = (url.searchParams.get("q") || "").trim();
+
+    if (!q) {
+      return response({
+        success: true,
+        data: []
+      });
+    }
+
+    const search = `%${q}%`;
+
+    const result = await db
+      .prepare(`
+        SELECT
+          id,
+          tag_number,
+          equipment_name,
+          equipment_type,
+          mcc,
+          feeder,
+          location_reference,
+          section,
+          area,
+          building,
+          exact_location,
+          location_note,
+          status,
+          created_at,
+          updated_at
+        FROM equipment
+        WHERE
+          tag_number LIKE ?
+          OR equipment_name LIKE ?
+          OR equipment_type LIKE ?
+          OR mcc LIKE ?
+          OR feeder LIKE ?
+          OR location_reference LIKE ?
+          OR section LIKE ?
+          OR area LIKE ?
+          OR building LIKE ?
+          OR exact_location LIKE ?
+        ORDER BY
+          CASE
+            WHEN tag_number = ? THEN 0
+            WHEN tag_number LIKE ? THEN 1
+            ELSE 2
+          END,
+          id DESC
+        LIMIT 100
+      `)
+      .bind(
+        search,
+        search,
+        search,
+        search,
+        search,
+        search,
+        search,
+        search,
+        search,
+        search,
+        q,
+        `${q}%`
+      )
+      .all();
+
+    return response({
+      success: true,
+      data: result.results || []
+    });
   }
 
   /*
-   * GET /api/requests/token/:token
-   *
-   * This must come before /api/requests/:id.
+   * GET /api/equipment
    */
-  if (
-    path.startsWith("/api/requests/token/") &&
-    method === "GET"
-  ) {
-    const token = decodeURIComponent(
-      path.replace("/api/requests/token/", "")
-    );
+  if (path === "/api/equipment" && method === "GET") {
+    const q = (url.searchParams.get("q") || "").trim();
+    const status = (url.searchParams.get("status") || "").trim();
 
-    if (!token) {
-      return response(
-        {
-          success: false,
-          message: "Token required"
-        },
-        400
-      );
-    }
+    let page = Number(url.searchParams.get("page") || 1);
+    let limit = Number(url.searchParams.get("limit") || 50);
 
-    return await getByToken(request, env, token);
-  }
-
-  /*
-   * All remaining request management endpoints
-   * are admin-only.
-   */
-  const admin = await requireAdmin(request, env);
-
-  if (!admin.ok) {
-    return response(
-      {
-        success: false,
-        message: admin.message
-      },
-      admin.status
-    );
-  }
-
-  /*
-   * GET /api/requests
-   */
-  if (path === "/api/requests" && method === "GET") {
-    const status = (
-      url.searchParams.get("status") || ""
-    ).trim();
-
-    let page = Number(
-      url.searchParams.get("page") || 1
-    );
-
-    let limit = Number(
-      url.searchParams.get("limit") || 50
-    );
-
-    if (!Number.isInteger(page) || page < 1) {
-      page = 1;
-    }
-
-    if (!Number.isInteger(limit) || limit < 1) {
-      limit = 50;
-    }
+    if (!Number.isInteger(page) || page < 1) page = 1;
+    if (!Number.isInteger(limit) || limit < 1) limit = 50;
 
     limit = Math.min(limit, 200);
 
     const offset = (page - 1) * limit;
 
-    let countQuery = `
-      SELECT COUNT(*) AS total
-      FROM requests
-    `;
-
-    let listQuery = `
-      SELECT
-        r.*,
-        a.username AS reviewer_username
-      FROM requests r
-      LEFT JOIN admins a
-        ON a.id = r.reviewed_by
-    `;
-
+    const conditions = [];
     const values = [];
 
+    if (q) {
+      const search = `%${q}%`;
+
+      conditions.push(`
+        (
+          tag_number LIKE ?
+          OR equipment_name LIKE ?
+          OR equipment_type LIKE ?
+          OR mcc LIKE ?
+          OR feeder LIKE ?
+          OR location_reference LIKE ?
+          OR section LIKE ?
+          OR area LIKE ?
+          OR building LIKE ?
+          OR exact_location LIKE ?
+        )
+      `);
+
+      values.push(
+        search,
+        search,
+        search,
+        search,
+        search,
+        search,
+        search,
+        search,
+        search,
+        search
+      );
+    }
+
     if (status) {
-      countQuery += ` WHERE status = ?`;
-      listQuery += ` WHERE r.status = ?`;
+      conditions.push("status = ?");
       values.push(status);
     }
 
-    listQuery += `
-      ORDER BY
-        CASE WHEN r.status = 'PENDING' THEN 0 ELSE 1 END,
-        r.id DESC
-      LIMIT ? OFFSET ?
-    `;
+    const where = conditions.length
+      ? `WHERE ${conditions.join(" AND ")}`
+      : "";
 
-    const count = await env.DB
-      .prepare(countQuery)
+    const countResult = await db
+      .prepare(`
+        SELECT COUNT(*) AS total
+        FROM equipment
+        ${where}
+      `)
       .bind(...values)
       .first();
 
-    const result = await env.DB
-      .prepare(listQuery)
+    const result = await db
+      .prepare(`
+        SELECT *
+        FROM equipment
+        ${where}
+        ORDER BY id DESC
+        LIMIT ? OFFSET ?
+      `)
       .bind(...values, limit, offset)
       .all();
 
-    const total = Number(count?.total || 0);
+    const total = Number(countResult?.total || 0);
 
     return response({
       success: true,
@@ -572,264 +254,44 @@ export default async function requestRoutes(request, env) {
   }
 
   /*
-   * GET /api/requests/:id
+   * POST /api/equipment
+   * Admin only
    */
-  if (
-    path.startsWith("/api/requests/") &&
-    method === "GET"
-  ) {
-    const identifier = path.replace(
-      "/api/requests/",
-      ""
-    );
+  if (path === "/api/equipment" && method === "POST") {
+    const admin = await requireAdmin(request, env);
 
-    if (!/^\d+$/.test(identifier)) {
+    if (!admin.ok) {
       return response(
         {
           success: false,
-          message: "Invalid request ID"
+          message: admin.message
         },
-        400
+        admin.status
       );
     }
-
-    const data = await getRequest(
-      env.DB,
-      Number(identifier)
-    );
-
-    if (!data) {
-      return response(
-        {
-          success: false,
-          message: "Request not found"
-        },
-        404
-      );
-    }
-
-    return response({
-      success: true,
-      data
-    });
-  }
-
-  /*
-   * PATCH /api/requests/:id/review
-   *
-   * APPROVED:
-   * - ADD creates equipment
-   * - EDIT applies changes
-   *
-   * REJECTED:
-   * - request is rejected
-   */
-  if (
-    path.startsWith("/api/requests/") &&
-    path.endsWith("/review") &&
-    method === "PATCH"
-  ) {
-    const idText = path
-      .replace("/api/requests/", "")
-      .replace("/review", "");
-
-    if (!/^\d+$/.test(idText)) {
-      return response(
-        {
-          success: false,
-          message: "Invalid request ID"
-        },
-        400
-      );
-    }
-
-    const requestId = Number(idText);
 
     const body = await request.json();
 
-    const decision = String(
-      body.status || ""
-    ).toUpperCase();
+    const tagNumber = String(body.tag_number || "").trim();
+    const equipmentName = String(body.equipment_name || "").trim();
+    const equipmentType = String(body.equipment_type || "").trim();
 
-    if (!["APPROVED", "REJECTED"].includes(decision)) {
+    if (!tagNumber || !equipmentName || !equipmentType) {
       return response(
         {
           success: false,
           message:
-            "status must be APPROVED or REJECTED"
+            "tag_number, equipment_name and equipment_type are required"
         },
         400
       );
     }
 
-    const existing = await getRequest(
-      env.DB,
-      requestId
-    );
+    const status = body.status || "ACTIVE";
 
-    if (!existing) {
-      return response(
-        {
-          success: false,
-          message: "Request not found"
-        },
-        404
-      );
-    }
-
-    if (existing.status !== "PENDING") {
-      return response(
-        {
-          success: false,
-          message:
-            "Only PENDING requests can be reviewed"
-        },
-        409
-      );
-    }
-
-    const reviewedAt = new Date().toISOString();
-
-    /*
-     * REJECT
-     */
-    if (decision === "REJECTED") {
-      const rejectionReason =
-        body.rejection_reason == null
-          ? null
-          : String(body.rejection_reason).trim();
-
-      await env.DB.batch([
-        env.DB
-          .prepare(`
-            UPDATE requests
-            SET
-              status = 'REJECTED',
-              reviewed_by = ?,
-              reviewed_at = ?,
-              rejection_reason = ?
-            WHERE id = ?
-            AND status = 'PENDING'
-          `)
-          .bind(
-            admin.id,
-            reviewedAt,
-            rejectionReason,
-            requestId
-          ),
-
-        env.DB
-          .prepare(`
-            INSERT INTO activity_history (
-              equipment_id,
-              action,
-              request_id,
-              performed_by
-            )
-            VALUES (?, 'REJECT_REQUEST', ?, ?)
-          `)
-          .bind(
-            existing.equipment_id,
-            requestId,
-            admin.id
-          )
-      ]);
-
-      return response({
-        success: true,
-        message: "Request rejected successfully",
-        data: await getRequest(env.DB, requestId)
-      });
-    }
-
-    /*
-     * APPROVE ADD
-     */
-    if (existing.request_type === "ADD") {
-      const values = {};
-
-      for (const change of existing.changes) {
-        if (
-          !change.field_name.includes(".")
-        ) {
-          values[change.field_name] =
-            change.new_value;
-        }
-      }
-
-      const tagNumber = values.tag_number;
-      const equipmentName = values.equipment_name;
-      const equipmentType = values.equipment_type;
-
-      if (
-        !tagNumber ||
-        !equipmentName ||
-        !equipmentType
-      ) {
-        return response(
-          {
-            success: false,
-            message:
-              "Request does not contain required equipment data"
-          },
-          400
-        );
-      }
-
-      const existingTag = await env.DB
-        .prepare(`
-          SELECT id
-          FROM equipment
-          WHERE tag_number = ?
-        `)
-        .bind(tagNumber)
-        .first();
-
-      if (existingTag) {
-        return response(
-          {
-            success: false,
-            message:
-              "Cannot approve: tag number already exists"
-          },
-          409
-        );
-      }
-
-      const electrical = {};
-
-      const additional = {};
-
-      for (const change of existing.changes) {
-        if (
-          change.field_name.startsWith(
-            "electrical."
-          )
-        ) {
-          electrical[
-            change.field_name.replace(
-              "electrical.",
-              ""
-            )
-          ] = change.new_value;
-        }
-
-        if (
-          change.field_name.startsWith(
-            "additional."
-          )
-        ) {
-          additional[
-            change.field_name.replace(
-              "additional.",
-              ""
-            )
-          ] = change.new_value;
-        }
-      }
-
-      await env.DB.batch([
-        env.DB
+    try {
+      await db.batch([
+        db
           .prepare(`
             INSERT INTO equipment (
               tag_number,
@@ -853,20 +315,20 @@ export default async function requestRoutes(request, env) {
             tagNumber,
             equipmentName,
             equipmentType,
-            values.mcc ?? null,
-            values.feeder ?? null,
-            values.location_reference ?? null,
-            values.section ?? null,
-            values.area ?? null,
-            values.building ?? null,
-            values.exact_location ?? null,
-            values.location_note ?? null,
-            values.status || "ACTIVE",
+            cleanValue(body.mcc),
+            cleanValue(body.feeder),
+            cleanValue(body.location_reference),
+            cleanValue(body.section),
+            cleanValue(body.area),
+            cleanValue(body.building),
+            cleanValue(body.exact_location),
+            cleanValue(body.location_note),
+            status,
             admin.id,
             admin.id
           ),
 
-        env.DB
+        db
           .prepare(`
             INSERT INTO equipment_electrical (
               equipment_id,
@@ -884,21 +346,26 @@ export default async function requestRoutes(request, env) {
               id, ?, ?, ?, ?, ?, ?, ?, ?, ?
             FROM equipment
             WHERE tag_number = ?
+            AND NOT EXISTS (
+              SELECT 1
+              FROM equipment_electrical
+              WHERE equipment_id = equipment.id
+            )
           `)
           .bind(
-            electrical.voltage ?? null,
-            electrical.power_kw ?? null,
-            electrical.hp ?? null,
-            electrical.current ?? null,
-            electrical.ampere ?? null,
-            electrical.grease ?? null,
-            electrical.frequency ?? null,
-            electrical.rpm ?? null,
-            electrical.phase ?? null,
+            cleanValue(body.voltage),
+            cleanValue(body.power_kw),
+            cleanValue(body.hp),
+            cleanValue(body.current),
+            cleanValue(body.ampere),
+            cleanValue(body.grease),
+            cleanValue(body.frequency),
+            cleanValue(body.rpm),
+            cleanValue(body.phase),
             tagNumber
           ),
 
-        env.DB
+        db
           .prepare(`
             INSERT INTO equipment_additional (
               equipment_id,
@@ -909,459 +376,639 @@ export default async function requestRoutes(request, env) {
               id, ?, ?
             FROM equipment
             WHERE tag_number = ?
+            AND NOT EXISTS (
+              SELECT 1
+              FROM equipment_additional
+              WHERE equipment_id = equipment.id
+            )
           `)
           .bind(
-            additional.note ?? null,
-            additional.last_maintenance ?? null,
+            cleanValue(body.note),
+            cleanValue(body.last_maintenance),
             tagNumber
           ),
 
-        env.DB
+        db
           .prepare(`
             INSERT INTO activity_history (
               equipment_id,
               action,
-              request_id,
+              old_value,
+              new_value,
               performed_by
             )
             SELECT
               id,
               'CREATE',
+              NULL,
               ?,
               ?
             FROM equipment
             WHERE tag_number = ?
           `)
           .bind(
-            requestId,
-            admin.id,
-            tagNumber
-          ),
-
-        env.DB
-          .prepare(`
-            UPDATE requests
-            SET
-              status = 'APPROVED',
-              equipment_id = (
-                SELECT id
-                FROM equipment
-                WHERE tag_number = ?
-              ),
-              reviewed_by = ?,
-              reviewed_at = ?
-            WHERE id = ?
-            AND status = 'PENDING'
-          `)
-          .bind(
-            tagNumber,
-            admin.id,
-            reviewedAt,
-            requestId
-          ),
-
-        env.DB
-          .prepare(`
-            INSERT INTO activity_history (
-              equipment_id,
-              action,
-              request_id,
-              performed_by
-            )
-            SELECT
-              id,
-              'APPROVE_REQUEST',
-              ?,
-              ?
-            FROM equipment
-            WHERE tag_number = ?
-          `)
-          .bind(
-            requestId,
+            JSON.stringify({
+              tag_number: tagNumber,
+              equipment_name: equipmentName,
+              equipment_type: equipmentType
+            }),
             admin.id,
             tagNumber
           )
       ]);
 
-      return response({
-        success: true,
-        message: "ADD request approved successfully",
-        data: await getRequest(
-          env.DB,
-          requestId
-        )
-      });
-    }
+      const created = await db
+        .prepare(`
+          SELECT id
+          FROM equipment
+          WHERE tag_number = ?
+        `)
+        .bind(tagNumber)
+        .first();
 
-    /*
-     * APPROVE EDIT
-     */
-    * APPROVE EDIT
-     */
-    if (existing.request_type === "EDIT") {
-      const equipmentId = existing.equipment_id;
-
-      const equipment = await getEquipmentSnapshot(
-        env.DB,
-        equipmentId
+      return response(
+        {
+          success: true,
+          message: "Equipment created successfully",
+          data: await getEquipment(db, created.id)
+        },
+        201
       );
-
-      if (!equipment) {
+    } catch (error) {
+      if (error.message?.includes("UNIQUE")) {
         return response(
           {
             success: false,
-            message:
-              "Equipment linked to this request no longer exists"
+            message: "Tag number already exists"
           },
-          404
+          409
         );
       }
 
-      const equipmentUpdates = [];
-      const equipmentValues = [];
-
-      const electrical = {
-        voltage: equipment.voltage,
-        power_kw: equipment.power_kw,
-        hp: equipment.hp,
-        current: equipment.current,
-        ampere: equipment.ampere,
-        grease: equipment.grease,
-        frequency: equipment.frequency,
-        rpm: equipment.rpm,
-        phase: equipment.phase
-      };
-
-      const additional = {
-        note: equipment.additional_note,
-        last_maintenance:
-          equipment.last_maintenance
-      };
-
-      for (const change of existing.changes) {
-        if (
-          EQUIPMENT_FIELDS.includes(
-            change.field_name
-          )
-        ) {
-          equipmentUpdates.push(
-            `${change.field_name} = ?`
-          );
-
-          equipmentValues.push(
-            change.new_value
-          );
-        }
-
-        if (
-          change.field_name.startsWith(
-            "electrical."
-          )
-        ) {
-          const field =
-            change.field_name.replace(
-              "electrical.",
-              ""
-            );
-
-          if (
-            ELECTRICAL_FIELDS.includes(field)
-          ) {
-            electrical[field] =
-              change.new_value;
-          }
-        }
-
-        if (
-          change.field_name.startsWith(
-            "additional."
-          )
-        ) {
-          const field =
-            change.field_name.replace(
-              "additional.",
-              ""
-            );
-
-          if (
-            ADDITIONAL_FIELDS.includes(field)
-          ) {
-            additional[field] =
-              change.new_value;
-          }
-        }
-      }
-
-      const statements = [];
-
-      if (equipmentUpdates.length) {
-        equipmentUpdates.push(
-          "updated_at = CURRENT_TIMESTAMP"
-        );
-
-        equipmentUpdates.push(
-          "updated_by = ?"
-        );
-
-        equipmentValues.push(admin.id);
-        equipmentValues.push(equipmentId);
-
-        statements.push(
-          env.DB
-            .prepare(`
-              UPDATE equipment
-              SET ${equipmentUpdates.join(", ")}
-              WHERE id = ?
-            `)
-            .bind(...equipmentValues)
-        );
-      }
-
-      const hasElectricalChanges =
-        existing.changes.some((change) =>
-          change.field_name.startsWith(
-            "electrical."
-          )
-        );
-
-      if (hasElectricalChanges) {
-        statements.push(
-          env.DB
-            .prepare(`
-              INSERT INTO equipment_electrical (
-                equipment_id,
-                voltage,
-                power_kw,
-                hp,
-                current,
-                ampere,
-                grease,
-                frequency,
-                rpm,
-                phase
-              )
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT(equipment_id)
-              DO UPDATE SET
-                voltage = excluded.voltage,
-                power_kw = excluded.power_kw,
-                hp = excluded.hp,
-                current = excluded.current,
-                ampere = excluded.ampere,
-                grease = excluded.grease,
-                frequency = excluded.frequency,
-                rpm = excluded.rpm,
-                phase = excluded.phase,
-                updated_at = CURRENT_TIMESTAMP
-            `)
-            .bind(
-              equipmentId,
-              electrical.voltage ?? null,
-              electrical.power_kw ?? null,
-              electrical.hp ?? null,
-              electrical.current ?? null,
-              electrical.ampere ?? null,
-              electrical.grease ?? null,
-              electrical.frequency ?? null,
-              electrical.rpm ?? null,
-              electrical.phase ?? null
-            )
-        );
-      }
-
-      const hasAdditionalChanges =
-        existing.changes.some((change) =>
-          change.field_name.startsWith(
-            "additional."
-          )
-        );
-
-      if (hasAdditionalChanges) {
-        statements.push(
-          env.DB
-            .prepare(`
-              INSERT INTO equipment_additional (
-                equipment_id,
-                note,
-                last_maintenance
-              )
-              VALUES (?, ?, ?)
-              ON CONFLICT(equipment_id)
-              DO UPDATE SET
-                note = excluded.note,
-                last_maintenance =
-                  excluded.last_maintenance,
-                updated_at = CURRENT_TIMESTAMP
-            `)
-            .bind(
-              equipmentId,
-              additional.note ?? null,
-              additional.last_maintenance ?? null
-            )
-        );
-      }
-
-      for (const change of existing.changes) {
-        statements.push(
-          env.DB
-            .prepare(`
-              INSERT INTO activity_history (
-                equipment_id,
-                action,
-                field_name,
-                old_value,
-                new_value,
-                performed_by,
-                request_id
-              )
-              VALUES (?, 'UPDATE', ?, ?, ?, ?, ?)
-            `)
-            .bind(
-              equipmentId,
-              change.field_name,
-              change.old_value,
-              change.new_value,
-              admin.id,
-              requestId
-            )
-        );
-      }
-
-      statements.push(
-        env.DB
-          .prepare(`
-            UPDATE requests
-            SET
-              status = 'APPROVED',
-              reviewed_by = ?,
-              reviewed_at = ?
-            WHERE id = ?
-            AND status = 'PENDING'
-          `)
-          .bind(
-            admin.id,
-            reviewedAt,
-            requestId
-          )
-      );
-
-      statements.push(
-        env.DB
-          .prepare(`
-            INSERT INTO activity_history (
-              equipment_id,
-              action,
-              request_id,
-              performed_by
-            )
-            VALUES (?, 'APPROVE_REQUEST', ?, ?)
-          `)
-          .bind(
-            equipmentId,
-            requestId,
-            admin.id
-          )
-      );
-
-      try {
-        await env.DB.batch(statements);
-      } catch (error) {
-        if (error.message?.includes("UNIQUE")) {
-          return response(
-            {
-              success: false,
-              message:
-                "Cannot approve: tag number already exists"
-            },
-            409
-          );
-        }
-
-        throw error;
-      }
-
-      return response({
-        success: true,
-        message: "EDIT request approved successfully",
-        data: await getRequest(
-          env.DB,
-          requestId
-        )
-      });
+      throw error;
     }
   }
 
   /*
-   * DELETE /api/requests/:id
-   * Admin only.
+   * GET /api/equipment/:tagNumber OR :id
    */
   if (
-    path.startsWith("/api/requests/") &&
-    method === "DELETE"
+    path.startsWith("/api/equipment/") &&
+    method === "GET"
   ) {
-    const identifier = path.replace(
-      "/api/requests/",
-      ""
+    const identifier = decodeURIComponent(
+      path.replace("/api/equipment/", "")
+    );
+
+    if (!identifier) {
+      return response(
+        {
+          success: false,
+          message: "Equipment identifier required"
+        },
+        400
+      );
+    }
+
+    let equipment;
+
+    if (/^\d+$/.test(identifier)) {
+      equipment = await db
+        .prepare("SELECT id FROM equipment WHERE id = ?")
+        .bind(Number(identifier))
+        .first();
+    } else {
+      equipment = await db
+        .prepare("SELECT id FROM equipment WHERE tag_number = ?")
+        .bind(identifier)
+        .first();
+    }
+
+    if (!equipment) {
+      return response(
+        {
+          success: false,
+          message: "Equipment not found"
+        },
+        404
+      );
+    }
+
+    return response({
+      success: true,
+      data: await getEquipment(db, equipment.id)
+    });
+  }
+
+  /*
+   * PATCH /api/equipment/:id
+   * Admin only
+   */
+  if (
+    path.startsWith("/api/equipment/") &&
+    method === "PATCH"
+  ) {
+    const admin = await requireAdmin(request, env);
+
+    if (!admin.ok) {
+      return response(
+        {
+          success: false,
+          message: admin.message
+        },
+        admin.status
+      );
+    }
+
+    const identifier = decodeURIComponent(
+      path.replace("/api/equipment/", "")
     );
 
     if (!/^\d+$/.test(identifier)) {
       return response(
         {
           success: false,
-          message: "Invalid request ID"
+          message: "Numeric equipment ID required"
         },
         400
       );
     }
 
-    const requestId = Number(identifier);
+    const equipmentId = Number(identifier);
 
-    const existing = await getRequest(
-      env.DB,
-      requestId
-    );
+    const current = await getEquipment(db, equipmentId);
 
-    if (!existing) {
+    if (!current) {
       return response(
         {
           success: false,
-          message: "Request not found"
+          message: "Equipment not found"
         },
         404
       );
     }
 
-    if (existing.status === "PENDING") {
-      return response(
-        {
-          success: false,
-          message:
-            "Pending request cannot be deleted"
-        },
-        409
+    const body = await request.json();
+
+    const changes = [];
+
+    for (const field of EQUIPMENT_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(body, field)) {
+        let newValue = body[field];
+
+        if (
+          field === "tag_number" ||
+          field === "equipment_name" ||
+          field === "equipment_type"
+        ) {
+          newValue = String(newValue || "").trim();
+
+          if (!newValue) {
+            return response(
+              {
+                success: false,
+                message: `${field} cannot be empty`
+              },
+              400
+            );
+          }
+        }
+
+        const oldValue = current[field];
+
+        if (String(oldValue ?? "") !== String(newValue ?? "")) {
+          changes.push({
+            table: "equipment",
+            field,
+            oldValue,
+            newValue
+          });
+        }
+      }
+    }
+
+    for (const field of ELECTRICAL_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(body, field)) {
+        const oldValue = current[field];
+
+        if (String(oldValue ?? "") !== String(body[field] ?? "")) {
+          changes.push({
+            table: "equipment_electrical",
+            field,
+            oldValue,
+            newValue: body[field]
+          });
+        }
+      }
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(body, "note")
+    ) {
+      const oldValue = current.additional_note;
+
+      if (String(oldValue ?? "") !== String(body.note ?? "")) {
+        changes.push({
+          table: "equipment_additional",
+          field: "note",
+          oldValue,
+          newValue: body.note
+        });
+      }
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(body, "last_maintenance")
+    ) {
+      const oldValue = current.last_maintenance;
+
+      if (
+        String(oldValue ?? "") !==
+        String(body.last_maintenance ?? "")
+      ) {
+        changes.push({
+          table: "equipment_additional",
+          field: "last_maintenance",
+          oldValue,
+          newValue: body.last_maintenance
+        });
+      }
+    }
+
+    if (changes.length === 0) {
+      return response({
+        success: true,
+        message: "No changes detected",
+        data: current
+      });
+    }
+
+    const statements = [];
+
+    const equipmentChanges = changes.filter(
+      (change) => change.table === "equipment"
+    );
+
+    if (equipmentChanges.length) {
+      const setParts = [];
+      const values = [];
+
+      for (const change of equipmentChanges) {
+        setParts.push(`${change.field} = ?`);
+        values.push(change.newValue);
+      }
+
+      setParts.push("updated_at = CURRENT_TIMESTAMP");
+      setParts.push("updated_by = ?");
+
+      values.push(admin.id);
+      values.push(equipmentId);
+
+      statements.push(
+        db
+          .prepare(`
+            UPDATE equipment
+            SET ${setParts.join(", ")}
+            WHERE id = ?
+          `)
+          .bind(...values)
       );
     }
 
-    await env.DB
-      .prepare(`
-        DELETE FROM requests
-        WHERE id = ?
-      `)
-      .bind(requestId)
-      .run();
+    const electricalChanges = changes.filter(
+      (change) => change.table === "equipment_electrical"
+    );
+
+    if (electricalChanges.length) {
+      const fields = {
+        voltage: current.voltage,
+        power_kw: current.power_kw,
+        hp: current.hp,
+        current: current.current,
+        ampere: current.ampere,
+        grease: current.grease,
+        frequency: current.frequency,
+        rpm: current.rpm,
+        phase: current.phase
+      };
+
+      for (const change of electricalChanges) {
+        fields[change.field] = change.newValue;
+      }
+
+      statements.push(
+        db
+          .prepare(`
+            INSERT INTO equipment_electrical (
+              equipment_id,
+              voltage,
+              power_kw,
+              hp,
+              current,
+              ampere,
+              grease,
+              frequency,
+              rpm,
+              phase
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(equipment_id)
+            DO UPDATE SET
+              voltage = excluded.voltage,
+              power_kw = excluded.power_kw,
+              hp = excluded.hp,
+              current = excluded.current,
+              ampere = excluded.ampere,
+              grease = excluded.grease,
+              frequency = excluded.frequency,
+              rpm = excluded.rpm,
+              phase = excluded.phase,
+              updated_at = CURRENT_TIMESTAMP
+          `)
+          .bind(
+            equipmentId,
+            fields.voltage ?? null,
+            fields.power_kw ?? null,
+            fields.hp ?? null,
+            fields.current ?? null,
+            fields.ampere ?? null,
+            fields.grease ?? null,
+            fields.frequency ?? null,
+            fields.rpm ?? null,
+            fields.phase ?? null
+          )
+      );
+    }
+
+    const additionalChanges = changes.filter(
+      (change) => change.table === "equipment_additional"
+    );
+
+    if (additionalChanges.length) {
+      let note = current.additional_note;
+      let lastMaintenance = current.last_maintenance;
+
+      for (const change of additionalChanges) {
+        if (change.field === "note") {
+          note = change.newValue;
+        }
+
+        if (change.field === "last_maintenance") {
+          lastMaintenance = change.newValue;
+        }
+      }
+
+      statements.push(
+        db
+          .prepare(`
+            INSERT INTO equipment_additional (
+              equipment_id,
+              note,
+              last_maintenance
+            )
+            VALUES (?, ?, ?)
+            ON CONFLICT(equipment_id)
+            DO UPDATE SET
+              note = excluded.note,
+              last_maintenance = excluded.last_maintenance,
+              updated_at = CURRENT_TIMESTAMP
+          `)
+          .bind(
+            equipmentId,
+            note ?? null,
+            lastMaintenance ?? null
+          )
+      );
+    }
+
+    for (const change of changes) {
+      statements.push(
+        db
+          .prepare(`
+            INSERT INTO activity_history (
+              equipment_id,
+              action,
+              field_name,
+              old_value,
+              new_value,
+              performed_by
+            )
+            VALUES (?, 'UPDATE', ?, ?, ?, ?)
+          `)
+          .bind(
+            equipmentId,
+            change.field,
+            change.oldValue == null
+              ? null
+              : String(change.oldValue),
+            change.newValue == null
+              ? null
+              : String(change.newValue),
+            admin.id
+          )
+      );
+    }
+
+    try {
+      await db.batch(statements);
+    } catch (error) {
+      if (error.message?.includes("UNIQUE")) {
+        return response(
+          {
+            success: false,
+            message: "Tag number already exists"
+          },
+          409
+        );
+      }
+
+      throw error;
+    }
 
     return response({
       success: true,
-      message: "Request deleted successfully"
+      message: "Equipment updated successfully",
+      data: await getEquipment(db, equipmentId)
+    });
+  }
+
+  /*
+   * DELETE /api/equipment/:id
+   * Admin only
+   */
+  if (
+    path.startsWith("/api/equipment/") &&
+    method === "DELETE"
+  ) {
+    const admin = await requireAdmin(request, env);
+
+    if (!admin.ok) {
+      return response(
+        {
+          success: false,
+          message: admin.message
+        },
+        admin.status
+      );
+    }
+
+    const identifier = decodeURIComponent(
+      path.replace("/api/equipment/", "")
+    );
+
+    if (!/^\d+$/.test(identifier)) {
+      return response(
+        {
+          success: false,
+          message: "Numeric equipment ID required"
+        },
+        400
+      );
+    }
+
+    const equipmentId = Number(identifier);
+
+    const equipment = await getEquipment(db, equipmentId);
+
+    if (!equipment) {
+      return response(
+        {
+          success: false,
+          message: "Equipment not found"
+        },
+        404
+        );
+    }
+
+    await db.batch([
+      db
+        .prepare(`
+          INSERT INTO activity_history (
+            equipment_id,
+            action,
+            old_value,
+            performed_by
+          )
+          VALUES (?, 'DELETE', ?, ?)
+        `)
+        .bind(
+          equipmentId,
+          JSON.stringify(equipment),
+          admin.id
+        ),
+
+      db
+        .prepare(`
+          DELETE FROM equipment
+          WHERE id = ?
+        `)
+        .bind(equipmentId)
+    ]);
+
+    return response({
+      success: true,
+      message: "Equipment deleted successfully"
+    });
+  }
+
+  /*
+   * POST /api/equipment/:id/restore
+   * Admin only
+   */
+  if (
+    path.startsWith("/api/equipment/") &&
+    path.endsWith("/restore") &&
+    method === "POST"
+  ) {
+    const admin = await requireAdmin(request, env);
+
+    if (!admin.ok) {
+      return response(
+        {
+          success: false,
+          message: admin.message
+        },
+        admin.status
+      );
+    }
+
+    const equipmentId = Number(
+      path.replace("/api/equipment/", "").replace("/restore", "")
+    );
+
+    if (!Number.isInteger(equipmentId)) {
+      return response(
+        {
+          success: false,
+          message: "Invalid equipment ID"
+        },
+        400
+      );
+    }
+
+    const equipment = await getEquipment(db, equipmentId);
+
+    if (!equipment) {
+      return response(
+        {
+          success: false,
+          message: "Equipment not found"
+        },
+        404
+      );
+    }
+
+    if (equipment.status === "ACTIVE") {
+      return response({
+        success: true,
+        message: "Equipment is already active",
+        data: equipment
+      });
+    }
+
+    await db.batch([
+      db
+        .prepare(`
+          UPDATE equipment
+          SET
+            status = 'ACTIVE',
+            updated_at = CURRENT_TIMESTAMP,
+            updated_by = ?
+          WHERE id = ?
+        `)
+        .bind(admin.id, equipmentId),
+
+      db
+        .prepare(`
+          INSERT INTO activity_history (
+            equipment_id,
+            action,
+            field_name,
+            old_value,
+            new_value,
+            performed_by
+          )
+          VALUES (?, 'RESTORE', 'status', ?, 'ACTIVE', ?)
+        `)
+        .bind(
+          equipmentId,
+          equipment.status,
+          admin.id
+        )
+    ]);
+
+    return response({
+      success: true,
+      message: "Equipment restored successfully",
+      data: await getEquipment(db, equipmentId)
     });
   }
 
   return response(
     {
       success: false,
-      message: "Request endpoint not found"
+      message: "Equipment endpoint not found"
     },
     404
   );
-          }
-    
+}
