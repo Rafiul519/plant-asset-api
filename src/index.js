@@ -395,7 +395,16 @@ export default {
 
             }
 
-
+if (
+    path === "/api/admin/admins" &&
+    method === "GET"
+) {
+    return await getAdminList(
+        request,
+        env,
+        cors
+    );
+}
             if (
                 path === "/api/admin/admins" &&
                 method === "POST"
