@@ -2668,7 +2668,54 @@ async function adminRejectRequest(
     );
 
 }
+/* ========================================
+   ADMIN LIST
+======================================== */
 
+async function getAdminList(
+    request,
+    env,
+    cors
+) {
+    const currentAdmin =
+        await requireAdmin(
+            request,
+            env
+        );
+
+    if (!currentAdmin) {
+        return unauthorized(
+            cors
+        );
+    }
+
+    const result =
+        await env.DB
+            .prepare(`
+                SELECT
+                    id,
+                    username,
+                    created_at,
+                    updated_at,
+                    last_login_at
+                FROM admins
+                ORDER BY
+                    created_at ASC
+            `)
+            .all();
+
+    return jsonResponse(
+        {
+            success: true,
+            count:
+                result.results.length,
+            admins:
+                result.results
+        },
+        200,
+        cors
+    );
+        }
 
 /* ========================================
    CREATE NEW ADMIN
