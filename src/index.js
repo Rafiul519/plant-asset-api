@@ -826,13 +826,12 @@ async function searchEquipment(
     const url =
         new URL(request.url);
 
-    const query =
+    const rawQuery =
         cleanString(
             url.searchParams.get("q")
         );
 
-
-    if (!query) {
+    if (!rawQuery) {
 
         return jsonResponse(
             {
@@ -846,10 +845,13 @@ async function searchEquipment(
 
     }
 
+    const query =
+        rawQuery
+            .toLowerCase()
+            .replace(/\s+/g, "");
 
     const search =
         `%${query}%`;
-
 
     const result =
         await env.DB
@@ -869,33 +871,94 @@ async function searchEquipment(
                     exact_location
                 FROM equipment
                 WHERE
-                    tag_number LIKE ?1
-                    OR equipment_name LIKE ?1
-                    OR equipment_type LIKE ?1
-                    OR feeder LIKE ?1
-                    OR mcc LIKE ?1
-                    OR load_center LIKE ?1
-                    OR section LIKE ?1
-                    OR area LIKE ?1
-                    OR building LIKE ?1
-                    OR exact_location LIKE ?1
+                    REPLACE(
+                        LOWER(COALESCE(tag_number, '')),
+                        ' ',
+                        ''
+                    ) LIKE ?1
+
+                    OR REPLACE(
+                        LOWER(COALESCE(equipment_name, '')),
+                        ' ',
+                        ''
+                    ) LIKE ?1
+
+                    OR REPLACE(
+                        LOWER(COALESCE(equipment_type, '')),
+                        ' ',
+                        ''
+                    ) LIKE ?1
+
+                    OR REPLACE(
+                        LOWER(COALESCE(feeder, '')),
+                        ' ',
+                        ''
+                    ) LIKE ?1
+
+                    OR REPLACE(
+                        LOWER(COALESCE(mcc, '')),
+                        ' ',
+                        ''
+                    ) LIKE ?1
+
+                    OR REPLACE(
+                        LOWER(COALESCE(load_center, '')),
+                        ' ',
+                        ''
+                    ) LIKE ?1
+
+                    OR REPLACE(
+                        LOWER(COALESCE(section, '')),
+                        ' ',
+                        ''
+                    ) LIKE ?1
+
+                    OR REPLACE(
+                        LOWER(COALESCE(area, '')),
+                        ' ',
+                        ''
+                    ) LIKE ?1
+
+                    OR REPLACE(
+                        LOWER(COALESCE(building, '')),
+                        ' ',
+                        ''
+                    ) LIKE ?1
+
+                    OR REPLACE(
+                        LOWER(COALESCE(exact_location, '')),
+                        ' ',
+                        ''
+                    ) LIKE ?1
+
                 ORDER BY
                     CASE
-                        WHEN LOWER(tag_number) =
-                            LOWER(?2)
+                        WHEN REPLACE(
+                            LOWER(COALESCE(tag_number, '')),
+                            ' ',
+                            ''
+                        ) = ?2
                         THEN 1
 
-                        WHEN LOWER(tag_number) LIKE
-                            LOWER(?2) || '%'
+                        WHEN REPLACE(
+                            LOWER(COALESCE(tag_number, '')),
+                            ' ',
+                            ''
+                        ) LIKE ?2 || '%'
                         THEN 2
 
-                        WHEN LOWER(equipment_name) LIKE
-                            LOWER(?2) || '%'
+                        WHEN REPLACE(
+                            LOWER(COALESCE(equipment_name, '')),
+                            ' ',
+                            ''
+                        ) LIKE ?2 || '%'
                         THEN 3
 
                         ELSE 4
                     END,
+
                     equipment_name ASC
+
                 LIMIT 10
             `)
             .bind(
@@ -903,7 +966,6 @@ async function searchEquipment(
                 query
             )
             .all();
-
 
     return jsonResponse(
         {
