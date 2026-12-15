@@ -1527,6 +1527,133 @@ async function adminGetEquipment(
         );
 
 
+    // Optional pagination: only used when ?page= is sent.
+    // Without it, the original behaviour below is unchanged.
+    const pageParam =
+        url.searchParams.get("page");
+
+
+    if (pageParam !== null) {
+
+        let pageSize =
+            parseInt(
+                url.searchParams.get("page_size"),
+                10
+            );
+
+        if (
+            !Number.isInteger(pageSize) ||
+            pageSize < 1
+        ) {
+            pageSize = 10;
+        }
+
+        if (pageSize > 100) {
+            pageSize = 100;
+        }
+
+
+        let page =
+            parseInt(pageParam, 10);
+
+        if (
+            !Number.isInteger(page) ||
+            page < 1
+        ) {
+            page = 1;
+        }
+
+
+        const where =
+            query
+                ? `WHERE
+                        tag_number LIKE ?1
+                        OR equipment_name LIKE ?1
+                        OR equipment_type LIKE ?1
+                        OR feeder LIKE ?1
+                        OR mcc LIKE ?1
+                        OR area LIKE ?1
+                        OR building LIKE ?1`
+                : "";
+
+        const order =
+            query
+                ? "ORDER BY equipment_name ASC, id ASC"
+                : "ORDER BY id DESC";
+
+
+        const countStatement =
+            env.DB.prepare(`
+                SELECT COUNT(*) AS total
+                FROM equipment
+                ${where}
+            `);
+
+        const countRow =
+            query
+                ? await countStatement
+                    .bind(`%${query}%`)
+                    .first()
+                : await countStatement.first();
+
+
+        const total =
+            countRow
+                ? Number(countRow.total)
+                : 0;
+
+        const totalPages =
+            Math.max(
+                1,
+                Math.ceil(total / pageSize)
+            );
+
+        if (page > totalPages) {
+            page = totalPages;
+        }
+
+
+        // pageSize and offset are validated integers
+        const offset =
+            (page - 1) * pageSize;
+
+        const listStatement =
+            env.DB.prepare(`
+                SELECT *
+                FROM equipment
+                ${where}
+                ${order}
+                LIMIT ${pageSize}
+                OFFSET ${offset}
+            `);
+
+        const pageResult =
+            query
+                ? await listStatement
+                    .bind(`%${query}%`)
+                    .all()
+                : await listStatement.all();
+
+
+        return jsonResponse(
+            {
+                success: true,
+                count:
+                    pageResult.results.length,
+                total,
+                page,
+                page_size: pageSize,
+                total_pages: totalPages,
+                results:
+                    pageResult.results
+            },
+            200,
+            cors
+        );
+
+    }
+
+
     let result;
 
 
