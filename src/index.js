@@ -304,6 +304,34 @@ export default {
             }
 
 
+            if (
+                path === "/api/admin/equipment/export" &&
+                method === "GET"
+            ) {
+
+                return await adminExportEquipment(
+                    request,
+                    env,
+                    cors
+                );
+
+            }
+
+
+            if (
+                path === "/api/admin/equipment/import" &&
+                method === "POST"
+            ) {
+
+                return await adminImportEquipment(
+                    request,
+                    env,
+                    cors
+                );
+
+            }
+
+
             const adminEquipmentMatch =
                 path.match(
                     /^\/api\/admin\/equipment\/(\d+)$/
@@ -3441,6 +3469,497 @@ function hasValue(value) {
         value !== null &&
         value !== undefined &&
         String(value).trim() !== ""
+    );
+
+}
+
+
+/* ========================================
+   ADMIN EXPORT EQUIPMENT (CSV)
+======================================== */
+
+function csvCell(value) {
+
+    if (
+        value === null ||
+        value === undefined
+    ) {
+        return "";
+    }
+
+    const text = String(value);
+
+    if (/[",\r\n]/.test(text)) {
+        return `"${text.replace(/"/g, '""')}"`;
+    }
+
+    return text;
+
+}
+
+
+async function adminExportEquipment(
+    request,
+    env,
+    cors
+) {
+
+    const admin =
+        await requireAdmin(
+            request,
+            env
+        );
+
+
+    if (!admin) {
+
+        return unauthorized(
+            cors
+        );
+
+    }
+
+
+    const result =
+        await env.DB
+            .prepare(`
+                SELECT ${ALLOWED_EQUIPMENT_FIELDS.join(", ")}
+                FROM equipment
+                ORDER BY id ASC
+            `)
+            .all();
+
+
+    const lines = [
+        ALLOWED_EQUIPMENT_FIELDS.join(",")
+    ];
+
+
+    for (const row of result.results) {
+
+        lines.push(
+            ALLOWED_EQUIPMENT_FIELDS
+                .map(field => csvCell(row[field]))
+                .join(",")
+        );
+
+    }
+
+
+    // UTF-8 BOM so Excel opens the file with the right encoding.
+    const csv =
+        "﻿" + lines.join("\r\n") + "\r\n";
+
+
+    return new Response(
+        csv,
+        {
+            status: 200,
+            headers: {
+                ...cors,
+                "Content-Type":
+                    "text/csv; charset=utf-8",
+                "Cache-Control":
+                    "no-store"
+            }
+        }
+    );
+
+}
+
+
+/* ========================================
+   ADMIN IMPORT EQUIPMENT
+======================================== */
+
+const IMPORT_MAX_ROWS = 500;
+const IMPORT_BATCH_SIZE = 100;
+const IMPORT_MAX_ERRORS = 100;
+
+
+async function adminImportEquipment(
+    request,
+    env,
+    cors
+) {
+
+    const admin =
+        await requireAdmin(
+            request,
+            env
+        );
+
+
+    if (!admin) {
+
+        return unauthorized(
+            cors
+        );
+
+    }
+
+
+    const body =
+        await readJson(request);
+
+
+    const rows =
+        body && body.rows;
+
+
+    if (
+        !Array.isArray(rows) ||
+        rows.length === 0
+    ) {
+
+        return jsonResponse(
+            {
+                success: false,
+                error:
+                    "No rows were provided."
+            },
+            400,
+            cors
+        );
+
+    }
+
+
+    if (rows.length > IMPORT_MAX_ROWS) {
+
+        return jsonResponse(
+            {
+                success: false,
+                error:
+                    `Too many rows in one request. Maximum is ${IMPORT_MAX_ROWS}.`
+            },
+            400,
+            cors
+        );
+
+    }
+
+
+    const updateExisting =
+        body.mode === "update";
+
+
+    // Row number of the first row, as the person sees it in their file
+    const startRow =
+        Number.isInteger(body.start_row) &&
+        body.start_row > 0
+            ? body.start_row
+            : 1;
+
+
+    const existingResult =
+        await env.DB
+            .prepare(`
+                SELECT id, tag_number
+                FROM equipment
+            `)
+            .all();
+
+
+    const existingByTag =
+        new Map();
+
+    for (const item of existingResult.results) {
+
+        if (hasValue(item.tag_number)) {
+
+            existingByTag.set(
+                String(item.tag_number)
+                    .trim()
+                    .toLowerCase(),
+                item.id
+            );
+
+        }
+
+    }
+
+
+    const seenInFile =
+        new Map();
+
+    const entries = [];
+    const errors = [];
+
+    let skipped = 0;
+
+
+    rows.forEach((row, index) => {
+
+        // The client may send the original file row number as "_row".
+        const rowNumber =
+            row &&
+            Number.isInteger(row._row) &&
+            row._row > 0
+                ? row._row
+                : startRow + index;
+
+
+        if (
+            !row ||
+            typeof row !== "object" ||
+            Array.isArray(row)
+        ) {
+
+            errors.push({
+                row: rowNumber,
+                error: "Invalid row."
+            });
+
+            return;
+
+        }
+
+
+        const data = {};
+
+        for (const field of ALLOWED_EQUIPMENT_FIELDS) {
+
+            data[field] =
+                normalizeValue(row[field]);
+
+        }
+
+
+        if (!data.tag_number) {
+
+            errors.push({
+                row: rowNumber,
+                error: "Tag number is required."
+            });
+
+            return;
+
+        }
+
+
+        const key =
+            data.tag_number.toLowerCase();
+
+
+        if (seenInFile.has(key)) {
+
+            errors.push({
+                row: rowNumber,
+                tag_number: data.tag_number,
+                error:
+                    `Duplicate tag number in file (first used in row ${seenInFile.get(key)}).`
+            });
+
+            return;
+
+        }
+
+        seenInFile.set(key, rowNumber);
+
+
+        const existingId =
+            existingByTag.get(key);
+
+
+        if (existingId) {
+
+            if (!updateExisting) {
+
+                skipped++;
+                return;
+
+            }
+
+
+            // Blank cells never overwrite existing data.
+            const fields =
+                ALLOWED_EQUIPMENT_FIELDS.filter(
+                    field =>
+                        field !== "tag_number" &&
+                        hasValue(data[field])
+                );
+
+
+            if (fields.length === 0) {
+
+                skipped++;
+                return;
+
+            }
+
+
+            const assignments =
+                fields.map(
+                    (field, i) =>
+                        `${field} = ?${i + 1}`
+                );
+
+
+            const statement =
+                env.DB
+                    .prepare(`
+                        UPDATE equipment
+                        SET
+                            ${assignments.join(", ")},
+                            updated_at = CURRENT_TIMESTAMP,
+                            updated_by = ?${fields.length + 1}
+                        WHERE id = ?${fields.length + 2}
+                    `)
+                    .bind(
+                        ...fields.map(field => data[field]),
+                        admin.id,
+                        existingId
+                    );
+
+
+            entries.push({
+                type: "update",
+                row: rowNumber,
+                tag_number: data.tag_number,
+                statement
+            });
+
+            return;
+
+        }
+
+
+        if (!data.equipment_name) {
+
+            errors.push({
+                row: rowNumber,
+                tag_number: data.tag_number,
+                error: "Equipment name is required."
+            });
+
+            return;
+
+        }
+
+
+        if (!data.status) {
+
+            data.status = "ACTIVE";
+
+        }
+
+
+        const columns =
+            ALLOWED_EQUIPMENT_FIELDS.filter(
+                field =>
+                    hasValue(data[field])
+            );
+
+
+        const placeholders =
+            columns.map(
+                (_, i) => `?${i + 1}`
+            );
+
+
+        const createdByIndex =
+            columns.length + 1;
+
+
+        const statement =
+            env.DB
+                .prepare(`
+                    INSERT INTO equipment (
+                        ${columns.join(", ")},
+                        created_by,
+                        updated_by
+                    )
+                    VALUES (
+                        ${placeholders.join(", ")},
+                        ?${createdByIndex},
+                        ?${createdByIndex}
+                    )
+                `)
+                .bind(
+                    ...columns.map(field => data[field]),
+                    admin.id
+                );
+
+
+        entries.push({
+            type: "insert",
+            row: rowNumber,
+            tag_number: data.tag_number,
+            statement
+        });
+
+    });
+
+
+    let inserted = 0;
+    let updated = 0;
+
+
+    for (
+        let i = 0;
+        i < entries.length;
+        i += IMPORT_BATCH_SIZE
+    ) {
+
+        const chunk =
+            entries.slice(
+                i,
+                i + IMPORT_BATCH_SIZE
+            );
+
+
+        try {
+
+            await env.DB.batch(
+                chunk.map(entry => entry.statement)
+            );
+
+            for (const entry of chunk) {
+
+                if (entry.type === "insert") {
+                    inserted++;
+                } else {
+                    updated++;
+                }
+
+            }
+
+        } catch (error) {
+
+            console.error(error);
+
+            // A failed batch is rolled back as a whole.
+            for (const entry of chunk) {
+
+                errors.push({
+                    row: entry.row,
+                    tag_number: entry.tag_number,
+                    error: "Database error. Row was not saved."
+                });
+
+            }
+
+        }
+
+    }
+
+
+    errors.sort((a, b) => a.row - b.row);
+
+
+    return jsonResponse(
+        {
+            success: true,
+            inserted,
+            updated,
+            skipped,
+            failed: errors.length,
+            errors:
+                errors.slice(0, IMPORT_MAX_ERRORS)
+        },
+        200,
+        cors
     );
 
 }
