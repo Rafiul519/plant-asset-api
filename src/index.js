@@ -3000,9 +3000,6 @@ async function getAdminList(
             cors
         );
     }
-    if (currentAdmin.role !== "super_admin") {
-        return forbidden(cors);
-    }
 
     const result =
         await env.DB
@@ -4240,7 +4237,7 @@ function forbidden(cors) {
         {
             success: false,
             error:
-                "Only a Super Admin can do this."
+                "Only Rafiul can change or edit this."
         },
         403,
         cors
