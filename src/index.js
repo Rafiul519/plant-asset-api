@@ -295,10 +295,16 @@ export default {
                 method === "POST"
             ) {
 
-                return await adminAddEquipment(
+                return await withActivity(
+                    request,
+                    env,
+                    "ADD_EQUIPMENT",
+                    {},
+                    () => adminAddEquipment(
                     request,
                     env,
                     cors
+                )
                 );
 
             }
@@ -323,10 +329,16 @@ export default {
                 method === "POST"
             ) {
 
-                return await adminImportEquipment(
+                return await withActivity(
+                    request,
+                    env,
+                    "IMPORT_EQUIPMENT",
+                    {},
+                    () => adminImportEquipment(
                     request,
                     env,
                     cors
+                )
                 );
 
             }
@@ -343,11 +355,17 @@ export default {
                 method === "PUT"
             ) {
 
-                return await adminUpdateEquipment(
+                return await withActivity(
+                    request,
+                    env,
+                    "UPDATE_EQUIPMENT",
+                    { id: Number(adminEquipmentMatch[1]) },
+                    () => adminUpdateEquipment(
                     request,
                     env,
                     adminEquipmentMatch[1],
                     cors
+                )
                 );
 
             }
@@ -358,11 +376,17 @@ export default {
                 method === "DELETE"
             ) {
 
-                return await adminDeleteEquipment(
+                return await withActivity(
+                    request,
+                    env,
+                    "DELETE_EQUIPMENT",
+                    { id: Number(adminEquipmentMatch[1]) },
+                    () => adminDeleteEquipment(
                     request,
                     env,
                     adminEquipmentMatch[1],
                     cors
+                )
                 );
 
             }
@@ -393,11 +417,17 @@ export default {
                 method === "POST"
             ) {
 
-                return await adminApproveRequest(
+                return await withActivity(
+                    request,
+                    env,
+                    "APPROVE_REQUEST",
+                    { id: Number(approveMatch[1]) },
+                    () => adminApproveRequest(
                     request,
                     env,
                     approveMatch[1],
                     cors
+                )
                 );
 
             }
@@ -414,11 +444,17 @@ export default {
                 method === "POST"
             ) {
 
-                return await adminRejectRequest(
+                return await withActivity(
+                    request,
+                    env,
+                    "REJECT_REQUEST",
+                    { id: Number(rejectMatch[1]) },
+                    () => adminRejectRequest(
                     request,
                     env,
                     rejectMatch[1],
                     cors
+                )
                 );
 
             }
@@ -438,10 +474,16 @@ if (
                 method === "POST"
             ) {
 
-                return await createNewAdmin(
+                return await withActivity(
+                    request,
+                    env,
+                    "CREATE_ADMIN",
+                    {},
+                    () => createNewAdmin(
                     request,
                     env,
                     cors
+                )
                 );
 
             }
@@ -458,6 +500,56 @@ if (
                     cors
                 );
 
+            }
+
+
+            if (
+                path === "/api/admin/history" &&
+                method === "GET"
+            ) {
+                return await getHistory(request, env, cors);
+            }
+
+
+            const reverseMatch =
+                path.match(
+                    /^\/api\/admin\/history\/(\d+)\/reverse$/
+                );
+
+            if (
+                reverseMatch &&
+                method === "POST"
+            ) {
+                return await reverseActivity(
+                    request,
+                    env,
+                    Number(reverseMatch[1]),
+                    cors
+                );
+            }
+
+
+            const deleteAdminMatch =
+                path.match(
+                    /^\/api\/admin\/admins\/(\d+)$/
+                );
+
+            if (
+                deleteAdminMatch &&
+                method === "DELETE"
+            ) {
+                return await withActivity(
+                    request,
+                    env,
+                    "DELETE_ADMIN",
+                    { id: Number(deleteAdminMatch[1]) },
+                    () => deleteAdmin(
+                        request,
+                        env,
+                        Number(deleteAdminMatch[1]),
+                        cors
+                    )
+                );
             }
 
 
@@ -663,7 +755,8 @@ async function adminLogin(
                 SELECT
                     id,
                     username,
-                    password_hash
+                    password_hash,
+                    role
                 FROM admins
                 WHERE username = ?1
                 LIMIT 1
@@ -742,7 +835,8 @@ async function adminLogin(
         token: token,
         admin: {
             id: admin.id,
-            username: admin.username
+            username: admin.username,
+            role: admin.role || "admin"
         }
     }),
         {
@@ -802,7 +896,8 @@ console.log(
             success: true,
             admin: {
                 id: admin.id,
-                username: admin.username
+                username: admin.username,
+                role: admin.role
             }
         },
         200,
@@ -2905,6 +3000,9 @@ async function getAdminList(
             cors
         );
     }
+    if (currentAdmin.role !== "super_admin") {
+        return forbidden(cors);
+    }
 
     const result =
         await env.DB
@@ -2912,6 +3010,7 @@ async function getAdminList(
                 SELECT
                     id,
                     username,
+                    role,
                     created_at,
                     updated_at,
                     last_login_at
@@ -2957,6 +3056,11 @@ async function createNewAdmin(
             cors
         );
 
+    }
+
+
+    if (currentAdmin.role !== "super_admin") {
+        return forbidden(cors);
     }
 
 
@@ -3256,7 +3360,26 @@ async function requireAdmin(
     }
 
 
-    return session;
+    // Role comes from the database (not the token) so a role change or a
+    // deleted admin takes effect immediately.
+    const row =
+        await env.DB
+            .prepare(
+                "SELECT role FROM admins WHERE id = ?1 LIMIT 1"
+            )
+            .bind(session.id)
+            .first();
+
+
+    if (!row) {
+        return null;
+    }
+
+
+    return {
+        ...session,
+        role: row.role || "admin"
+    };
 
 }
 
@@ -3647,6 +3770,11 @@ async function adminExportEquipment(
     }
 
 
+    if (admin.role !== "super_admin") {
+        return forbidden(cors);
+    }
+
+
     const result =
         await env.DB
             .prepare(`
@@ -3723,6 +3851,11 @@ async function adminImportEquipment(
             cors
         );
 
+    }
+
+
+    if (admin.role !== "super_admin") {
+        return forbidden(cors);
     }
 
 
@@ -4095,3 +4228,683 @@ async function adminImportEquipment(
 /* ========================================
    END OF INDEX.JS
 ======================================== */
+
+
+/* ========================================
+   ROLES / FORBIDDEN
+======================================== */
+
+function forbidden(cors) {
+
+    return jsonResponse(
+        {
+            success: false,
+            error:
+                "Only a Super Admin can do this."
+        },
+        403,
+        cors
+    );
+
+}
+
+
+/* ========================================
+   ACTIVITY HISTORY
+   - Every edit / delete / approve / reject is written to activity_log.
+   - Only the latest ACTIVITY_KEEP rows are kept (older ones are deleted
+     automatically at the time of each new entry).
+   - The history list is read 10 rows per call (no COUNT query).
+======================================== */
+
+const ACTIVITY_KEEP = 50;
+const ACTIVITY_PAGE_SIZE = 10;
+const REVERSIBLE_ACTIONS = new Set([
+    "ADD_EQUIPMENT",
+    "UPDATE_EQUIPMENT",
+    "DELETE_EQUIPMENT",
+    "APPROVE_REQUEST",
+    "REJECT_REQUEST"
+]);
+
+
+function sameEquipment(a, b) {
+
+    if (!a || !b) {
+        return false;
+    }
+
+    return ALLOWED_EQUIPMENT_FIELDS.every(
+        field =>
+            String(a[field] ?? "") ===
+            String(b[field] ?? "")
+    );
+
+}
+
+
+function changedFields(before, after) {
+
+    if (!before || !after) {
+        return [];
+    }
+
+    return ALLOWED_EQUIPMENT_FIELDS.filter(
+        field =>
+            String(before[field] ?? "") !==
+            String(after[field] ?? "")
+    );
+
+}
+
+
+async function getEquipmentRow(env, id) {
+
+    if (!id) {
+        return null;
+    }
+
+    return await env.DB
+        .prepare("SELECT * FROM equipment WHERE id = ?1 LIMIT 1")
+        .bind(id)
+        .first();
+
+}
+
+
+async function getRequestTag(env, requestRow) {
+
+    if (!requestRow) {
+        return "";
+    }
+
+    const row = await env.DB
+        .prepare(`
+            SELECT new_value
+            FROM request_changes
+            WHERE request_id = ?1 AND field_name = 'tag_number'
+            LIMIT 1
+        `)
+        .bind(requestRow.id)
+        .first();
+
+    if (row && row.new_value) {
+        return row.new_value;
+    }
+
+    if (requestRow.equipment_id) {
+        const eq = await getEquipmentRow(env, requestRow.equipment_id);
+        return eq ? eq.tag_number : "";
+    }
+
+    return "";
+
+}
+
+
+/* Statements that write one log row and trim the table to ACTIVITY_KEEP. */
+function activityStatements(env, entry) {
+
+    return [
+        env.DB
+            .prepare(`
+                INSERT INTO activity_log (
+                    admin_id, admin_name, action, entity_type,
+                    entity_id, summary, before_json, after_json
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            `)
+            .bind(
+                entry.admin_id ?? null,
+                entry.admin_name,
+                entry.action,
+                entry.entity_type,
+                entry.entity_id ?? null,
+                entry.summary || "",
+                entry.before == null ? null : JSON.stringify(entry.before),
+                entry.after == null ? null : JSON.stringify(entry.after)
+            ),
+        env.DB
+            .prepare(`
+                DELETE FROM activity_log
+                WHERE id <= (
+                    SELECT id FROM activity_log
+                    ORDER BY id DESC
+                    LIMIT 1 OFFSET ?1
+                )
+            `)
+            .bind(ACTIVITY_KEEP)
+    ];
+
+}
+
+
+/* Runs a normal handler and, if it succeeded, records what changed.
+   A logging problem can never break the real action. */
+async function withActivity(request, env, kind, ref, run) {
+
+    let admin = null;
+    let before = null;
+
+    try {
+        admin = await requireAdmin(request, env);
+
+        if (admin) {
+            before = await activityBefore(env, kind, ref);
+        }
+    } catch (error) {
+        console.error("activity before failed", error);
+    }
+
+    const response = await run();
+
+    try {
+        if (admin && response.status >= 200 && response.status < 300) {
+            const body = await response.clone().json().catch(() => ({}));
+            const entry = await activityEntry(env, admin, kind, ref, before, body);
+
+            if (entry) {
+                await env.DB.batch(activityStatements(env, entry));
+            }
+        }
+    } catch (error) {
+        console.error("activity log failed", error);
+    }
+
+    return response;
+
+}
+
+
+async function activityBefore(env, kind, ref) {
+
+    if (kind === "UPDATE_EQUIPMENT" || kind === "DELETE_EQUIPMENT") {
+        return { equipment: await getEquipmentRow(env, ref.id) };
+    }
+
+    if (kind === "APPROVE_REQUEST" || kind === "REJECT_REQUEST") {
+        const requestRow = await env.DB
+            .prepare("SELECT * FROM requests WHERE id = ?1 LIMIT 1")
+            .bind(ref.id)
+            .first();
+
+        return {
+            request: requestRow,
+            tag: await getRequestTag(env, requestRow),
+            equipment:
+                requestRow && requestRow.request_type === "EDIT_EQUIPMENT"
+                    ? await getEquipmentRow(env, requestRow.equipment_id)
+                    : null
+        };
+    }
+
+    if (kind === "DELETE_ADMIN") {
+        return {
+            admin: await env.DB
+                .prepare("SELECT id, username, role FROM admins WHERE id = ?1 LIMIT 1")
+                .bind(ref.id)
+                .first()
+        };
+    }
+
+    return null;
+
+}
+
+
+async function activityEntry(env, admin, kind, ref, before, body) {
+
+    const base = {
+        admin_id: admin.id,
+        admin_name: admin.username,
+        action: kind
+    };
+
+    if (kind === "ADD_EQUIPMENT") {
+        const row = await getEquipmentRow(env, body.equipment_id);
+
+        return {
+            ...base,
+            entity_type: "equipment",
+            entity_id: body.equipment_id,
+            summary: `Added equipment ${row ? row.tag_number : "#" + body.equipment_id}`,
+            after: { equipment: row }
+        };
+    }
+
+    if (kind === "UPDATE_EQUIPMENT") {
+        const row = await getEquipmentRow(env, ref.id);
+        const fields = changedFields(before && before.equipment, row);
+
+        return {
+            ...base,
+            entity_type: "equipment",
+            entity_id: ref.id,
+            summary:
+                `Edited ${row ? row.tag_number : "#" + ref.id}` +
+                (fields.length ? ` (${fields.join(", ")})` : ""),
+            before,
+            after: { equipment: row }
+        };
+    }
+
+    if (kind === "DELETE_EQUIPMENT") {
+        const row = before && before.equipment;
+
+        return {
+            ...base,
+            entity_type: "equipment",
+            entity_id: ref.id,
+            summary: `Deleted equipment ${row ? row.tag_number : "#" + ref.id}`,
+            before
+        };
+    }
+
+    if (kind === "APPROVE_REQUEST") {
+        const req = before && before.request;
+        let after = null;
+
+        if (req && req.request_type === "EDIT_EQUIPMENT") {
+            after = await getEquipmentRow(env, req.equipment_id);
+        } else if (req && before.tag) {
+            after = await env.DB
+                .prepare("SELECT * FROM equipment WHERE LOWER(tag_number) = LOWER(?1) LIMIT 1")
+                .bind(before.tag)
+                .first();
+        }
+
+        return {
+            ...base,
+            entity_type: "request",
+            entity_id: ref.id,
+            summary:
+                `Approved ${req && req.request_type === "ADD_EQUIPMENT" ? "new equipment" : "change"} request #${ref.id}` +
+                (before && before.tag ? ` (${before.tag})` : ""),
+            before: {
+                request_type: req ? req.request_type : null,
+                equipment: before ? before.equipment : null
+            },
+            after: { equipment: after }
+        };
+    }
+
+    if (kind === "REJECT_REQUEST") {
+        return {
+            ...base,
+            entity_type: "request",
+            entity_id: ref.id,
+            summary:
+                `Rejected request #${ref.id}` +
+                (before && before.tag ? ` (${before.tag})` : "")
+        };
+    }
+
+    if (kind === "IMPORT_EQUIPMENT") {
+        return {
+            ...base,
+            entity_type: "equipment",
+            summary:
+                `Imported data: ${body.inserted || 0} added, ${body.updated || 0} updated`
+        };
+    }
+
+    if (kind === "CREATE_ADMIN") {
+        return {
+            ...base,
+            entity_type: "admin",
+            entity_id: body.admin_id,
+            summary: "Created a new admin"
+        };
+    }
+
+    if (kind === "DELETE_ADMIN") {
+        const target = before && before.admin;
+
+        return {
+            ...base,
+            entity_type: "admin",
+            entity_id: ref.id,
+            summary: `Deleted admin ${target ? target.username : "#" + ref.id}`
+        };
+    }
+
+    return null;
+
+}
+
+
+/* ----------------------------------------
+   GET /api/admin/history?page=1
+   10 rows per call; page 1..5 (50 rows kept)
+---------------------------------------- */
+async function getHistory(request, env, cors) {
+
+    const admin = await requireAdmin(request, env);
+
+    if (!admin) {
+        return unauthorized(cors);
+    }
+
+    const url = new URL(request.url);
+    const maxPage = Math.ceil(ACTIVITY_KEEP / ACTIVITY_PAGE_SIZE);
+    const page = Math.min(
+        Math.max(parseInt(url.searchParams.get("page"), 10) || 1, 1),
+        maxPage
+    );
+
+    // one extra row tells us if a next page exists (no COUNT query)
+    const result = await env.DB
+        .prepare(`
+            SELECT
+                id, admin_name, action, entity_type, entity_id,
+                summary, reversed_at, reversed_by, created_at
+            FROM activity_log
+            ORDER BY id DESC
+            LIMIT ?1 OFFSET ?2
+        `)
+        .bind(
+            ACTIVITY_PAGE_SIZE + 1,
+            (page - 1) * ACTIVITY_PAGE_SIZE
+        )
+        .all();
+
+    const rows = result.results || [];
+    const hasMore = rows.length > ACTIVITY_PAGE_SIZE && page < maxPage;
+
+    return jsonResponse(
+        {
+            success: true,
+            page,
+            page_size: ACTIVITY_PAGE_SIZE,
+            has_more: hasMore,
+            results: rows
+                .slice(0, ACTIVITY_PAGE_SIZE)
+                .map(row => ({
+                    ...row,
+                    reversible:
+                        REVERSIBLE_ACTIONS.has(row.action) &&
+                        !row.reversed_at
+                }))
+        },
+        200,
+        cors
+    );
+
+}
+
+
+/* ----------------------------------------
+   POST /api/admin/history/:id/reverse  (Super Admin only)
+---------------------------------------- */
+async function reverseActivity(request, env, id, cors) {
+
+    const admin = await requireAdmin(request, env);
+
+    if (!admin) {
+        return unauthorized(cors);
+    }
+
+    if (admin.role !== "super_admin") {
+        return forbidden(cors);
+    }
+
+    const fail = (message, status = 409) =>
+        jsonResponse({ success: false, error: message }, status, cors);
+
+    const entry = await env.DB
+        .prepare("SELECT * FROM activity_log WHERE id = ?1 LIMIT 1")
+        .bind(id)
+        .first();
+
+    if (!entry) {
+        return fail("History entry not found.", 404);
+    }
+
+    if (entry.reversed_at) {
+        return fail("This action was already reversed.");
+    }
+
+    if (!REVERSIBLE_ACTIONS.has(entry.action)) {
+        return fail("This kind of action cannot be reversed.", 400);
+    }
+
+    let before = null;
+    let after = null;
+
+    try {
+        before = entry.before_json ? JSON.parse(entry.before_json) : null;
+        after = entry.after_json ? JSON.parse(entry.after_json) : null;
+    } catch {
+        return fail("History data is damaged. Cannot reverse.", 400);
+    }
+
+    const changedLater =
+        "This equipment was changed after this action. Reverse the newer change first.";
+
+    const statements = [];
+
+    const restoreFields = (row) => {
+        const assignments = ALLOWED_EQUIPMENT_FIELDS.map(
+            (field, index) => `${field} = ?${index + 1}`
+        );
+
+        return env.DB
+            .prepare(`
+                UPDATE equipment
+                SET ${assignments.join(", ")},
+                    updated_at = CURRENT_TIMESTAMP,
+                    updated_by = ?${ALLOWED_EQUIPMENT_FIELDS.length + 1}
+                WHERE id = ?${ALLOWED_EQUIPMENT_FIELDS.length + 2}
+            `)
+            .bind(
+                ...ALLOWED_EQUIPMENT_FIELDS.map(field => row[field] ?? null),
+                admin.id,
+                row.id
+            );
+    };
+
+    const setPending = (requestId) =>
+        env.DB
+            .prepare(`
+                UPDATE requests
+                SET status = 'PENDING',
+                    reviewed_at = NULL,
+                    reviewed_by = NULL,
+                    rejection_reason = NULL
+                WHERE id = ?1
+            `)
+            .bind(requestId);
+
+    const deleteEquipment = (equipmentId) =>
+        env.DB
+            .prepare("DELETE FROM equipment WHERE id = ?1")
+            .bind(equipmentId);
+
+    if (entry.action === "ADD_EQUIPMENT") {
+        const was = after && after.equipment;
+        const cur = was ? await getEquipmentRow(env, was.id) : null;
+
+        if (!cur) { return fail("This equipment no longer exists."); }
+        if (!sameEquipment(cur, was)) { return fail(changedLater); }
+
+        statements.push(deleteEquipment(cur.id));
+    }
+
+    else if (entry.action === "UPDATE_EQUIPMENT") {
+        const old = before && before.equipment;
+        const was = after && after.equipment;
+        const cur = was ? await getEquipmentRow(env, was.id) : null;
+
+        if (!old || !cur) { return fail("This equipment no longer exists."); }
+        if (!sameEquipment(cur, was)) { return fail(changedLater); }
+
+        statements.push(restoreFields(old));
+    }
+
+    else if (entry.action === "DELETE_EQUIPMENT") {
+        const old = before && before.equipment;
+
+        if (!old) { return fail("Nothing saved to restore.", 400); }
+
+        if (await getEquipmentRow(env, old.id)) {
+            return fail("This equipment already exists.");
+        }
+
+        const tagUsed = await env.DB
+            .prepare("SELECT id FROM equipment WHERE LOWER(tag_number) = LOWER(?1) LIMIT 1")
+            .bind(old.tag_number)
+            .first();
+
+        if (tagUsed) {
+            return fail("Another equipment now uses this tag number.");
+        }
+
+        const columns = Object.keys(old);
+
+        statements.push(
+            env.DB
+                .prepare(`
+                    INSERT INTO equipment (${columns.join(", ")})
+                    VALUES (${columns.map((_, i) => "?" + (i + 1)).join(", ")})
+                `)
+                .bind(...columns.map(column => old[column] ?? null))
+        );
+    }
+
+    else if (entry.action === "APPROVE_REQUEST") {
+        const req = await env.DB
+            .prepare("SELECT id, status FROM requests WHERE id = ?1 LIMIT 1")
+            .bind(entry.entity_id)
+            .first();
+
+        if (!req || req.status !== "APPROVED") {
+            return fail("This request is no longer in approved state.");
+        }
+
+        const was = after && after.equipment;
+        const cur = was ? await getEquipmentRow(env, was.id) : null;
+
+        if (!cur) { return fail("The equipment of this request no longer exists."); }
+        if (!sameEquipment(cur, was)) { return fail(changedLater); }
+
+        if (before && before.request_type === "EDIT_EQUIPMENT") {
+            if (!before.equipment) { return fail("Nothing saved to restore.", 400); }
+            statements.push(restoreFields(before.equipment));
+        } else {
+            statements.push(deleteEquipment(cur.id));
+        }
+
+        statements.push(setPending(entry.entity_id));
+    }
+
+    else if (entry.action === "REJECT_REQUEST") {
+        const req = await env.DB
+            .prepare("SELECT id, status FROM requests WHERE id = ?1 LIMIT 1")
+            .bind(entry.entity_id)
+            .first();
+
+        if (!req || req.status !== "REJECTED") {
+            return fail("This request is no longer in rejected state.");
+        }
+
+        statements.push(setPending(entry.entity_id));
+    }
+
+    statements.push(
+        env.DB
+            .prepare(`
+                UPDATE activity_log
+                SET reversed_at = CURRENT_TIMESTAMP, reversed_by = ?1
+                WHERE id = ?2
+            `)
+            .bind(admin.username, id)
+    );
+
+    statements.push(
+        ...activityStatements(env, {
+            admin_id: admin.id,
+            admin_name: admin.username,
+            action: "REVERSE",
+            entity_type: entry.entity_type,
+            entity_id: entry.entity_id,
+            summary: `Reversed: ${entry.summary}`
+        })
+    );
+
+    try {
+        await env.DB.batch(statements);
+    } catch (error) {
+        console.error(error);
+        return fail("Database refused the reverse. Nothing was changed.", 500);
+    }
+
+    return jsonResponse(
+        { success: true, message: "Action reversed successfully." },
+        200,
+        cors
+    );
+
+}
+
+
+/* ----------------------------------------
+   DELETE /api/admin/admins/:id  (Super Admin only)
+---------------------------------------- */
+async function deleteAdmin(request, env, id, cors) {
+
+    const admin = await requireAdmin(request, env);
+
+    if (!admin) {
+        return unauthorized(cors);
+    }
+
+    if (admin.role !== "super_admin") {
+        return forbidden(cors);
+    }
+
+    const fail = (message, status = 409) =>
+        jsonResponse({ success: false, error: message }, status, cors);
+
+    if (id === admin.id) {
+        return fail("You cannot delete your own account.");
+    }
+
+    const target = await env.DB
+        .prepare("SELECT id, username, role FROM admins WHERE id = ?1 LIMIT 1")
+        .bind(id)
+        .first();
+
+    if (!target) {
+        return fail("Admin not found.", 404);
+    }
+
+    if (target.role === "super_admin") {
+        const count = await env.DB
+            .prepare("SELECT COUNT(*) AS n FROM admins WHERE role = 'super_admin'")
+            .first();
+
+        if (!count || count.n <= 1) {
+            return fail("The last Super Admin cannot be deleted.");
+        }
+    }
+
+    try {
+        await env.DB
+            .prepare("DELETE FROM admins WHERE id = ?1")
+            .bind(id)
+            .run();
+    } catch (error) {
+        console.error(error);
+        return fail(
+            "This admin is linked to existing equipment/requests, so the database does not allow deleting it.",
+            409
+        );
+    }
+
+    return jsonResponse(
+        { success: true, message: "Admin deleted successfully." },
+        200,
+        cors
+    );
+
+}
