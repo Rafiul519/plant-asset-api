@@ -4991,7 +4991,7 @@ async function deleteAdmin(request, env, id, cors) {
 
 /* ========================================
    SEARCH COUNTER + HOME INFO
-   - Every real (non-empty) search adds 1 to the global counter.
+   - Every search that FINDS at least one result adds 1 to the global counter.
    - The write happens AFTER the answer is sent (ctx.waitUntil), so it
      never slows the search down, and a counter problem can never make a
      search fail.
@@ -5020,17 +5020,24 @@ async function countedSearch(request, env, ctx, cors) {
         return response;
     }
 
-    ctx.waitUntil(
-        env.DB
-            .prepare("UPDATE app_stats SET value = value + 1 WHERE key = 'search_count'")
-            .run()
-            .catch((error) => console.error("counter failed", error))
-    );
-
     try {
         const data = await response.json();
 
-        data.total_searches = Number(counter.value || 0) + 1;
+        const found =
+            Array.isArray(data.results) && data.results.length > 0;
+
+        // only a search that finds something is counted
+        if (found) {
+            ctx.waitUntil(
+                env.DB
+                    .prepare("UPDATE app_stats SET value = value + 1 WHERE key = 'search_count'")
+                    .run()
+                    .catch((error) => console.error("counter failed", error))
+            );
+        }
+
+        data.total_searches =
+            Number(counter.value || 0) + (found ? 1 : 0);
 
         return jsonResponse(data, 200, cors);
     } catch {
