@@ -149,7 +149,7 @@ const SECTION_FIELDS = {
 
 
 export default {
-    async fetch(request, env) {
+    async fetch(request, env, ctx) {
 
         const url = new URL(request.url);
         const method = request.method;
@@ -220,10 +220,63 @@ export default {
                 path === "/api/equipment/search" &&
                 method === "GET"
             ) {
-                return await searchEquipment(
+                return await countedSearch(
                     request,
                     env,
+                    ctx,
                     cors
+                );
+            }
+
+
+            if (
+                path === "/api/home-info" &&
+                method === "GET"
+            ) {
+                return await getHomeInfo(env, cors);
+            }
+
+
+            if (
+                path === "/api/admin/safety-tips" &&
+                method === "GET"
+            ) {
+                return await listSafetyTips(request, env, cors);
+            }
+
+
+            if (
+                path === "/api/admin/safety-tips" &&
+                method === "POST"
+            ) {
+                return await withActivity(
+                    request,
+                    env,
+                    "ADD_TIP",
+                    {},
+                    () => addSafetyTip(request, env, cors)
+                );
+            }
+
+
+            const tipMatch =
+                path.match(/^\/api\/admin\/safety-tips\/(\d+)$/);
+
+            if (
+                tipMatch &&
+                method === "DELETE"
+            ) {
+                return await withActivity(
+                    request,
+                    env,
+                    "DELETE_TIP",
+                    { id: Number(tipMatch[1]) },
+                    () => deleteSafetyTip(
+                        request,
+                        env,
+                        Number(tipMatch[1]),
+                        cors
+                    )
                 );
             }
 
@@ -4435,6 +4488,15 @@ async function activityBefore(env, kind, ref) {
         };
     }
 
+    if (kind === "DELETE_TIP") {
+        return {
+            tip: await env.DB
+                .prepare("SELECT id, tip_text, author_name FROM safety_tips WHERE id = ?1 LIMIT 1")
+                .bind(ref.id)
+                .first()
+        };
+    }
+
     if (kind === "DELETE_ADMIN") {
         return {
             admin: await env.DB
@@ -4533,6 +4595,26 @@ async function activityEntry(env, admin, kind, ref, before, body) {
             summary:
                 `Rejected request #${ref.id}` +
                 (before && before.tag ? ` (${before.tag})` : "")
+        };
+    }
+
+    if (kind === "ADD_TIP") {
+        return {
+            ...base,
+            entity_type: "tip",
+            entity_id: body.tip_id,
+            summary: `Added safety tip: "${String(body.tip_text || "").slice(0, 80)}"`
+        };
+    }
+
+    if (kind === "DELETE_TIP") {
+        const tip = before && before.tip;
+
+        return {
+            ...base,
+            entity_type: "tip",
+            entity_id: ref.id,
+            summary: `Deleted safety tip: "${String((tip && tip.tip_text) || "").slice(0, 80)}"`
         };
     }
 
@@ -4900,6 +4982,220 @@ async function deleteAdmin(request, env, id, cors) {
 
     return jsonResponse(
         { success: true, message: "Admin deleted successfully." },
+        200,
+        cors
+    );
+
+}
+
+
+/* ========================================
+   SEARCH COUNTER + HOME INFO
+   - Every real (non-empty) search adds 1 to the global counter.
+   - The write happens AFTER the answer is sent (ctx.waitUntil), so it
+     never slows the search down, and a counter problem can never make a
+     search fail.
+   - The response also carries the current total, so the number refreshes
+     for everyone each time they search (no polling).
+======================================== */
+
+async function countedSearch(request, env, ctx, cors) {
+
+    const q = new URL(request.url).searchParams.get("q");
+
+    // empty search: behave exactly as before, do not count
+    if (!q || !q.trim()) {
+        return await searchEquipment(request, env, cors);
+    }
+
+    const [response, counter] = await Promise.all([
+        searchEquipment(request, env, cors),
+        env.DB
+            .prepare("SELECT value FROM app_stats WHERE key = 'search_count'")
+            .first()
+            .catch(() => null)
+    ]);
+
+    if (!response.ok || !counter) {
+        return response;
+    }
+
+    ctx.waitUntil(
+        env.DB
+            .prepare("UPDATE app_stats SET value = value + 1 WHERE key = 'search_count'")
+            .run()
+            .catch((error) => console.error("counter failed", error))
+    );
+
+    try {
+        const data = await response.json();
+
+        data.total_searches = Number(counter.value || 0) + 1;
+
+        return jsonResponse(data, 200, cors);
+    } catch {
+        return response;
+    }
+
+}
+
+
+async function getHomeInfo(env, cors) {
+
+    // India time day number: the tip changes once per day
+    const day = Math.floor((Date.now() + 19800000) / 86400000);
+
+    let counter = null;
+    let tip = null;
+
+    try {
+        const [c, t] = await env.DB.batch([
+            env.DB.prepare("SELECT value FROM app_stats WHERE key = 'search_count'"),
+            env.DB
+                .prepare(`
+                    SELECT tip_text, author_name
+                    FROM safety_tips
+                    ORDER BY id
+                    LIMIT 1
+                    OFFSET COALESCE(
+                        ?1 % NULLIF((SELECT COUNT(*) FROM safety_tips), 0),
+                        0
+                    )
+                `)
+                .bind(day)
+        ]);
+
+        counter = (c.results || [])[0] || null;
+        tip = (t.results || [])[0] || null;
+    } catch (error) {
+        console.error("home-info failed", error);
+    }
+
+    return jsonResponse(
+        {
+            success: true,
+            total_searches: counter ? Number(counter.value || 0) : null,
+            tip: tip
+                ? { text: tip.tip_text, author: tip.author_name }
+                : null
+        },
+        200,
+        cors
+    );
+
+}
+
+
+/* ========================================
+   SAFETY TIPS (admin)
+======================================== */
+
+const MAX_SAFETY_TIPS = 100;
+
+async function listSafetyTips(request, env, cors) {
+
+    const admin = await requireAdmin(request, env);
+
+    if (!admin) {
+        return unauthorized(cors);
+    }
+
+    const result = await env.DB
+        .prepare(`
+            SELECT id, tip_text, author_name, created_at
+            FROM safety_tips
+            ORDER BY id DESC
+        `)
+        .all();
+
+    return jsonResponse(
+        { success: true, tips: result.results || [] },
+        200,
+        cors
+    );
+
+}
+
+
+async function addSafetyTip(request, env, cors) {
+
+    const admin = await requireAdmin(request, env);
+
+    if (!admin) {
+        return unauthorized(cors);
+    }
+
+    const fail = (message, status = 400) =>
+        jsonResponse({ success: false, error: message }, status, cors);
+
+    let body = {};
+
+    try {
+        body = await request.json();
+    } catch {
+        return fail("Invalid request.");
+    }
+
+    const text = cleanString(body.tip_text).slice(0, 200);
+    const author = (cleanString(body.author_name) || admin.username).slice(0, 40);
+
+    if (text.length < 5) {
+        return fail("Please write the safety tip (at least 5 characters).");
+    }
+
+    const count = await env.DB
+        .prepare("SELECT COUNT(*) AS n FROM safety_tips")
+        .first();
+
+    if (count && count.n >= MAX_SAFETY_TIPS) {
+        return fail(`Maximum ${MAX_SAFETY_TIPS} tips allowed. Delete an old one first.`, 409);
+    }
+
+    const result = await env.DB
+        .prepare(`
+            INSERT INTO safety_tips (tip_text, author_name, created_by)
+            VALUES (?1, ?2, ?3)
+        `)
+        .bind(text, author, admin.id)
+        .run();
+
+    return jsonResponse(
+        {
+            success: true,
+            tip_id: result.meta.last_row_id,
+            tip_text: text,
+            message: "Safety tip added."
+        },
+        201,
+        cors
+    );
+
+}
+
+
+async function deleteSafetyTip(request, env, id, cors) {
+
+    const admin = await requireAdmin(request, env);
+
+    if (!admin) {
+        return unauthorized(cors);
+    }
+
+    const result = await env.DB
+        .prepare("DELETE FROM safety_tips WHERE id = ?1")
+        .bind(id)
+        .run();
+
+    if (!result.meta || !result.meta.changes) {
+        return jsonResponse(
+            { success: false, error: "Tip not found." },
+            404,
+            cors
+        );
+    }
+
+    return jsonResponse(
+        { success: true, message: "Safety tip deleted." },
         200,
         cors
     );
