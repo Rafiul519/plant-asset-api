@@ -4603,7 +4603,7 @@ async function activityEntry(env, admin, kind, ref, before, body) {
             ...base,
             entity_type: "tip",
             entity_id: body.tip_id,
-            summary: `Added safety tip: "${String(body.tip_text || "").slice(0, 80)}"`
+            summary: `Added safety tip: "${String(body.tip_text || "").replace(/\s+/g, " ").slice(0, 80)}"`
         };
     }
 
@@ -4614,7 +4614,7 @@ async function activityEntry(env, admin, kind, ref, before, body) {
             ...base,
             entity_type: "tip",
             entity_id: ref.id,
-            summary: `Deleted safety tip: "${String((tip && tip.tip_text) || "").slice(0, 80)}"`
+            summary: `Deleted safety tip: "${String((tip && tip.tip_text) || "").replace(/\s+/g, " ").slice(0, 80)}"`
         };
     }
 
@@ -5047,10 +5047,60 @@ async function countedSearch(request, env, ctx, cors) {
 }
 
 
-async function getHomeInfo(env, cors) {
+/* Which tip is on show right now.
+   Time is cut into "windows" of random length (8 to 26 hours). The length of
+   every window and the tip picked for it come from a fixed formula, so
+   everybody sees the same tip, nothing is stored, and the tip changes at
+   irregular times (about 10h, 15h, 24h ...). The tip is never the same as the
+   one in the previous window (when there are 2 or more tips). */
 
-    // India time day number: the tip changes once per day
-    const day = Math.floor((Date.now() + 19800000) / 86400000);
+function mixNumber(n) {
+
+    let x = (Math.imul(n + 1, 2654435761) ^ 0x9e3779b9) >>> 0;
+
+    x = Math.imul(x ^ (x >>> 16), 2246822507) >>> 0;
+    x = Math.imul(x ^ (x >>> 13), 3266489909) >>> 0;
+
+    return (x ^ (x >>> 16)) >>> 0;
+
+}
+
+const TIP_ANCHOR = Date.UTC(2026, 0, 1);
+const HOUR_MS = 3600000;
+
+function tipWindowHours(i) {
+    return 8 + (mixNumber(i * 7 + 1) % 19);      // 8 .. 26 hours
+}
+
+function currentTipIndex(count, now) {
+
+    if (count <= 0) {
+        return -1;
+    }
+
+    let start = TIP_ANCHOR;
+    let i = 0;
+    let index = mixNumber(5) % count;
+
+    // walk window by window; every window moves to a DIFFERENT tip
+    while (start + tipWindowHours(i) * HOUR_MS <= now && i < 20000) {
+
+        start += tipWindowHours(i) * HOUR_MS;
+        i += 1;
+
+        if (count > 1) {
+            index =
+                (index + 1 + (mixNumber(i * 13 + 5) % (count - 1))) % count;
+        }
+
+    }
+
+    return index;
+
+}
+
+
+async function getHomeInfo(env, cors) {
 
     let counter = null;
     let tip = null;
@@ -5058,22 +5108,15 @@ async function getHomeInfo(env, cors) {
     try {
         const [c, t] = await env.DB.batch([
             env.DB.prepare("SELECT value FROM app_stats WHERE key = 'search_count'"),
-            env.DB
-                .prepare(`
-                    SELECT tip_text, author_name
-                    FROM safety_tips
-                    ORDER BY id
-                    LIMIT 1
-                    OFFSET COALESCE(
-                        ?1 % NULLIF((SELECT COUNT(*) FROM safety_tips), 0),
-                        0
-                    )
-                `)
-                .bind(day)
+            env.DB.prepare("SELECT tip_text, author_name FROM safety_tips ORDER BY id")
         ]);
 
         counter = (c.results || [])[0] || null;
-        tip = (t.results || [])[0] || null;
+
+        const tips = t.results || [];
+        const index = currentTipIndex(tips.length, Date.now());
+
+        tip = index >= 0 ? tips[index] : null;
     } catch (error) {
         console.error("home-info failed", error);
     }
@@ -5097,7 +5140,8 @@ async function getHomeInfo(env, cors) {
    SAFETY TIPS (admin)
 ======================================== */
 
-const MAX_SAFETY_TIPS = 100;
+const MAX_SAFETY_TIPS = 20;
+const MAX_TIP_LENGTH = 1000;
 
 async function listSafetyTips(request, env, cors) {
 
@@ -5143,7 +5187,10 @@ async function addSafetyTip(request, env, cors) {
         return fail("Invalid request.");
     }
 
-    const text = cleanString(body.tip_text).slice(0, 200);
+    const text =
+        cleanString(String(body.tip_text ?? "").replace(/\r\n?/g, "\n"))
+            .replace(/\n{3,}/g, "\n\n")
+            .slice(0, MAX_TIP_LENGTH);
     const author = (cleanString(body.author_name) || admin.username).slice(0, 40);
 
     if (text.length < 5) {
