@@ -233,7 +233,50 @@ export default {
                 path === "/api/home-info" &&
                 method === "GET"
             ) {
-                return await getHomeInfo(env, cors);
+                return await getHomeInfo(request, env, ctx, cors);
+            }
+
+
+            // public: next safety tip(s) for the home card buffer
+            if (
+                path === "/api/safety-tips/next" &&
+                method === "GET"
+            ) {
+                return await getNextTips(request, env, cors);
+            }
+
+
+            // public: like (+1) / remove own like (-1)
+            const likeMatch =
+                path.match(/^\/api\/safety-tips\/(\d+)\/like$/);
+
+            if (
+                likeMatch &&
+                method === "POST"
+            ) {
+                return await likeSafetyTip(
+                    request,
+                    env,
+                    Number(likeMatch[1]),
+                    cors
+                );
+            }
+
+
+            // public: usage counter (Next clicks)
+            if (
+                path === "/api/track" &&
+                method === "POST"
+            ) {
+                return await trackUsage(request, env, cors);
+            }
+
+
+            if (
+                path === "/api/admin/stats" &&
+                method === "GET"
+            ) {
+                return await getUsageStats(request, env, ctx, cors);
             }
 
 
@@ -5100,38 +5143,263 @@ function currentTipIndex(count, now) {
 }
 
 
-async function getHomeInfo(env, cors) {
+/* ---------- shared helpers ---------- */
 
-    let counter = null;
-    let tip = null;
+/* All tips in a fixed order. Works even before the like_count column exists. */
+async function readTips(env) {
 
     try {
-        const [c, t] = await env.DB.batch([
-            env.DB.prepare("SELECT value FROM app_stats WHERE key = 'search_count'"),
-            env.DB.prepare("SELECT tip_text, author_name FROM safety_tips ORDER BY id")
-        ]);
+        const result = await env.DB
+            .prepare("SELECT id, tip_text, author_name, like_count FROM safety_tips ORDER BY id")
+            .all();
 
-        counter = (c.results || [])[0] || null;
+        return result.results || [];
+    } catch {
+        const result = await env.DB
+            .prepare("SELECT id, tip_text, author_name FROM safety_tips ORDER BY id")
+            .all();
 
-        const tips = t.results || [];
-        const index = currentTipIndex(tips.length, Date.now());
-
-        tip = index >= 0 ? tips[index] : null;
-    } catch (error) {
-        console.error("home-info failed", error);
+        return result.results || [];
     }
+
+}
+
+function publicTip(row) {
+    return {
+        id: row.id,
+        text: row.tip_text,
+        author: row.author_name,
+        likes: Number(row.like_count || 0)
+    };
+}
+
+/* "n" tips starting at position "start", going round the list. */
+function takeTips(tips, start, n) {
+
+    const out = [];
+
+    for (let k = 0; k < Math.min(n, tips.length); k++) {
+        out.push(publicTip(tips[(start + k) % tips.length]));
+    }
+
+    return out;
+
+}
+
+/* Calendar day in India time, e.g. "2027-01-02". */
+function istDay(ms) {
+    return new Date(ms + 19800000).toISOString().slice(0, 10);
+}
+
+/* Adds to today's counter. Never breaks the request if the table is missing. */
+async function addDailyStat(env, key, amount) {
+
+    try {
+        await env.DB
+            .prepare(`
+                INSERT INTO daily_stats (day, key, value)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(day, key) DO UPDATE SET value = value + ?3
+            `)
+            .bind(istDay(Date.now()), key, amount)
+            .run();
+    } catch (error) {
+        console.error("daily stat failed", error);
+    }
+
+}
+
+
+async function getHomeInfo(request, env, ctx, cors) {
+
+    let counter = null;
+    let tips = [];
+
+    // the app sends open=1 at most 3 times per minute from one device
+    if (new URL(request.url).searchParams.get("open") === "1") {
+        ctx.waitUntil(addDailyStat(env, "opens", 1));
+    }
+
+    const [counterResult, tipsResult] = await Promise.allSettled([
+        env.DB
+            .prepare("SELECT value FROM app_stats WHERE key = 'search_count'")
+            .first(),
+        readTips(env)
+    ]);
+
+    if (counterResult.status === "fulfilled") {
+        counter = counterResult.value;
+    } else {
+        console.error("home-info counter failed", counterResult.reason);
+    }
+
+    if (tipsResult.status === "fulfilled") {
+        tips = tipsResult.value;
+    } else {
+        console.error("home-info tips failed", tipsResult.reason);
+    }
+
+    const index = currentTipIndex(tips.length, Date.now());
+
+    // the tip on show now + the next 3, so "Next" never has to wait
+    const list = index >= 0 ? takeTips(tips, index, 4) : [];
 
     return jsonResponse(
         {
             success: true,
             total_searches: counter ? Number(counter.value || 0) : null,
-            tip: tip
-                ? { text: tip.tip_text, author: tip.author_name }
-                : null
+            tip: list[0] || null,
+            tips: list,
+            total_tips: tips.length
         },
         200,
         cors
     );
+
+}
+
+
+/* The tip(s) that come after tip "after" (wraps to the first one). */
+async function getNextTips(request, env, cors) {
+
+    const params = new URL(request.url).searchParams;
+    const after = Number(params.get("after")) || 0;
+    const n = Math.min(Math.max(Math.floor(Number(params.get("n")) || 1), 1), 3);
+
+    const tips = await readTips(env);
+
+    let start = tips.findIndex((tip) => tip.id > after);
+
+    if (start < 0) {
+        start = 0;
+    }
+
+    return jsonResponse(
+        {
+            success: true,
+            tips: takeTips(tips, start, n),
+            total_tips: tips.length
+        },
+        200,
+        cors
+    );
+
+}
+
+
+/* Small public body sent as plain text (no CORS pre-check needed). */
+async function readSmallBody(request) {
+
+    try {
+        const text = await request.text();
+
+        return text.length > 200 ? {} : (JSON.parse(text) || {});
+    } catch {
+        return {};
+    }
+
+}
+
+
+async function likeSafetyTip(request, env, id, cors) {
+
+    const body = await readSmallBody(request);
+
+    if (body.delta !== 1 && body.delta !== -1) {
+        return jsonResponse(
+            { success: false, error: "Invalid like." },
+            400,
+            cors
+        );
+    }
+
+    const result = await env.DB
+        .prepare("UPDATE safety_tips SET like_count = MAX(0, like_count + ?1) WHERE id = ?2")
+        .bind(body.delta, id)
+        .run();
+
+    if (!result.meta || !result.meta.changes) {
+        return jsonResponse(
+            { success: false, error: "Tip not found." },
+            404,
+            cors
+        );
+    }
+
+    return jsonResponse({ success: true }, 200, cors);
+
+}
+
+
+async function trackUsage(request, env, cors) {
+
+    const body = await readSmallBody(request);
+
+    // one message can add 10 Next clicks at most
+    const next = Math.min(Math.max(Math.floor(Number(body.next) || 0), 0), 10);
+
+    if (next > 0) {
+        await addDailyStat(env, "next_clicks", next);
+    }
+
+    return jsonResponse({ success: true }, 200, cors);
+
+}
+
+
+/* Admin only: last 7 days of usage. */
+async function getUsageStats(request, env, ctx, cors) {
+
+    const admin = await requireAdmin(request, env);
+
+    if (!admin) {
+        return unauthorized(cors);
+    }
+
+    const now = Date.now();
+    const days = [];
+
+    for (let i = 0; i < 7; i++) {
+        days.push({ day: istDay(now - i * 86400000), opens: 0, next_clicks: 0 });
+    }
+
+    let rows = [];
+
+    try {
+        const result = await env.DB
+            .prepare("SELECT day, key, value FROM daily_stats WHERE day >= ?1")
+            .bind(days[6].day)
+            .all();
+
+        rows = result.results || [];
+    } catch (error) {
+        console.error("stats failed", error);
+
+        return jsonResponse(
+            { success: false, error: "Usage table is not created yet." },
+            500,
+            cors
+        );
+    }
+
+    rows.forEach((row) => {
+        const entry = days.find((d) => d.day === row.day);
+
+        if (entry && (row.key === "opens" || row.key === "next_clicks")) {
+            entry[row.key] = Number(row.value || 0);
+        }
+    });
+
+    // keep the table tiny: drop anything older than 90 days
+    ctx.waitUntil(
+        env.DB
+            .prepare("DELETE FROM daily_stats WHERE day < ?1")
+            .bind(istDay(now - 90 * 86400000))
+            .run()
+            .catch((error) => console.error("stats cleanup failed", error))
+    );
+
+    return jsonResponse({ success: true, days }, 200, cors);
 
 }
 
@@ -5141,7 +5409,7 @@ async function getHomeInfo(env, cors) {
 ======================================== */
 
 const MAX_SAFETY_TIPS = 20;
-const MAX_TIP_LENGTH = 1000;
+const MAX_TIP_LENGTH = 1500;
 
 async function listSafetyTips(request, env, cors) {
 
@@ -5151,13 +5419,17 @@ async function listSafetyTips(request, env, cors) {
         return unauthorized(cors);
     }
 
-    const result = await env.DB
-        .prepare(`
-            SELECT id, tip_text, author_name, created_at
-            FROM safety_tips
-            ORDER BY id DESC
-        `)
+    const listQuery = (columns) => env.DB
+        .prepare(`SELECT ${columns} FROM safety_tips ORDER BY id DESC`)
         .all();
+
+    let result;
+
+    try {
+        result = await listQuery("id, tip_text, author_name, created_at, like_count");
+    } catch {
+        result = await listQuery("id, tip_text, author_name, created_at");
+    }
 
     return jsonResponse(
         { success: true, tips: result.results || [] },
